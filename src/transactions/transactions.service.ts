@@ -1,0 +1,134 @@
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { TransactionsRepository } from './transactions.repository';
+import { ListTransactionsDto } from './dto/list-transactions.dto';
+import { ValidateTransactionDto } from './dto/validate-transaction.dto';
+import { AccountsService } from '../accounts/accounts.service';
+import { ScraperFactory } from '../scrapers/scraper.factory';
+import { AccountLockService } from '../scrapers/account-lock.service';
+import { parseQueryDateToDayRange } from '../scrapers/date.util';
+import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
+import { mapRawTransactions } from './transaction-mapper.util';
+import { TransactionRecord } from './transaction.types';
+
+// The receiving bank's internal reference for a transfer often differs from
+// the one shown on the payer's own receipt — in practice only the trailing
+// digits line up (e.g. an interbank Pago Móvil ref vs. BDV's own reference
+// for the same movement). Match on the tail only, optionally narrowed by an
+// exact `monto` check (see ValidateTransactionDto) to avoid false positives.
+const REFERENCE_SUFFIX_LENGTH = 6;
+
+function toReferenceSuffix(reference: string): string {
+  return reference.length > REFERENCE_SUFFIX_LENGTH
+    ? reference.slice(-REFERENCE_SUFFIX_LENGTH)
+    : reference;
+}
+
+function formatValidateResponse(t: TransactionRecord) {
+  return {
+    success: true,
+    data: {
+      referencia: t.referencia,
+      monto: t.monto,
+      tipo_movimieto: t.tipo,
+      descripcion: t.descripcion,
+      fecha: t.fecha,
+      used: t.used,
+    },
+  };
+}
+
+@Injectable()
+export class TransactionsService {
+  private readonly logger = new Logger(TransactionsService.name);
+
+  constructor(
+    private readonly transactionsRepository: TransactionsRepository,
+    private readonly accountsService: AccountsService,
+    private readonly scraperFactory: ScraperFactory,
+    private readonly accountLock: AccountLockService,
+  ) {}
+
+  async list(dto: ListTransactionsDto): Promise<TransactionRecord[]> {
+    // Filtering happens in the query itself now, unlike the original which
+    // fetched `limit` rows first and then filtered in Python (silently
+    // shrinking the effective page size whenever a filter was applied).
+    return this.transactionsRepository.findMany({
+      limit: dto.limit,
+      offset: dto.offset,
+      cuenta: dto.cuenta,
+      accountName: dto.account_name,
+      referencia: dto.referencia,
+    });
+  }
+
+  /**
+   * Port of `GET /transaction/validate` (`transaction/routes.py`). Looks up
+   * the transaction first; only scrapes the bank on a miss. The original
+   * had a latent bug where the per-account lock key and the scraper
+   * constructor args were read from mismatched dict keys — this version
+   * uses `account_name` as the lock key and the decrypted credentials
+   * directly, so there's no ambiguity.
+   */
+  async validate(dto: ValidateTransactionDto) {
+    const dateRange = parseQueryDateToDayRange(dto.date);
+    if (!dateRange) {
+      throw new BadRequestException(
+        `Invalid date '${dto.date}' — expected YYYY-MM-DD or DD/MM/YYYY`,
+      );
+    }
+
+    const referenciaSuffix = toReferenceSuffix(dto.reference);
+
+    const existing = await this.transactionsRepository.findOneForValidate({
+      referenciaSuffix,
+      dateRange,
+      used: dto.get_used,
+      monto: dto.monto,
+    });
+    if (existing) {
+      if (dto.set_used && !existing.used) {
+        await this.transactionsRepository.markUsed(existing.id);
+        existing.used = true;
+      }
+      return formatValidateResponse(existing);
+    }
+
+    // Not found — scrape the account (serialized per account_name so two
+    // concurrent requests for the same account don't scrape twice at once).
+    const account = await this.accountsService.getDecryptedByName(dto.account_name);
+
+    const newTransactionsSaved = await this.accountLock.withCooldownLock(
+      dto.account_name,
+      SCRAPE_COOLDOWN_MS,
+      async () => {
+        this.logger.log(`Scraping account '${dto.account_name}' (${account.bank}) on demand`);
+        const scraper = this.scraperFactory.create(account);
+        const raw = await scraper.scrapeAndReturn();
+        const parsed = mapRawTransactions(raw, account.bank, account.accountName);
+        return this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
+      },
+    );
+    this.logger.log(`Saved ${newTransactionsSaved} new transaction(s) for '${dto.account_name}'`);
+
+    const afterScrape = await this.transactionsRepository.findOneForValidate({
+      referenciaSuffix,
+      dateRange,
+      used: dto.get_used,
+      monto: dto.monto,
+    });
+    if (!afterScrape) {
+      throw new NotFoundException('Transaction not found after scraping.');
+    }
+
+    if (dto.set_used && !afterScrape.used) {
+      await this.transactionsRepository.markUsed(afterScrape.id);
+      afterScrape.used = true;
+    }
+    return formatValidateResponse(afterScrape);
+  }
+}
