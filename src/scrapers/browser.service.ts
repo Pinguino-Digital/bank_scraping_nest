@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { chromium, Browser } from 'playwright-core';
+import { chromium, Browser, BrowserContext } from 'playwright-core';
 
 /**
  * In production (BROWSER_WS_ENDPOINT set), connects to a remote,
@@ -40,5 +40,39 @@ export class BrowserService {
     );
     const headless = this.config.get<string>('HEADLESS_MODE') !== 'false';
     return chromium.launch({ headless });
+  }
+
+  /**
+   * A `newContext()` that looks less like a remote-datacenter bot to
+   * anti-fraud/anti-bot WAFs (e.g. Radware, in front of BDV's site): the
+   * browserless self-hosted image dropped its server-side stealth support,
+   * so evasion has to happen client-side via context locale/headers plus
+   * `navigator` patches applied before any page script runs.
+   */
+  async createStealthContext(
+    browser: Browser,
+    viewport: { width: number; height: number } = { width: 1920, height: 1080 },
+  ): Promise<BrowserContext> {
+    const context = await browser.newContext({
+      viewport,
+      locale: 'es-VE',
+      timezoneId: 'America/Caracas',
+      extraHTTPHeaders: { 'Accept-Language': 'es-VE,es;q=0.9' },
+    });
+
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      Object.defineProperty(navigator, 'languages', { get: () => ['es-VE', 'es'] });
+      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+      (window as unknown as { chrome: unknown }).chrome = { runtime: {} };
+
+      const originalQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
+      window.navigator.permissions.query = (parameters: PermissionDescriptor) =>
+        parameters.name === 'notifications'
+          ? Promise.resolve({ state: Notification.permission } as PermissionStatus)
+          : originalQuery(parameters);
+    });
+
+    return context;
   }
 }

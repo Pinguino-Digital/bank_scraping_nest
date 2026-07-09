@@ -29,7 +29,7 @@ export class BncScraper implements IBankScraper {
     let browser: Browser | undefined;
     try {
       browser = await this.browserService.connect();
-      const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+      const context = await this.browserService.createStealthContext(browser);
       const page = await context.newPage();
 
       const loggedIn = await this.login(page);
