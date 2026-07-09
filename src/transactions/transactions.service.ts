@@ -28,6 +28,18 @@ function toReferenceSuffix(reference: string): string {
     : reference;
 }
 
+// A row committed by the scrape's upsert has occasionally been missed by the
+// very next select against Supabase (observed ~100ms after the insert log
+// line) — a transient read-after-write blip through Supavisor/PgBouncer
+// rather than a matching-logic bug (the same query finds the row moments
+// later). Retry briefly instead of failing the request outright.
+const POST_SCRAPE_LOOKUP_RETRIES = 3;
+const POST_SCRAPE_LOOKUP_DELAY_MS = 300;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function formatValidateResponse(t: TransactionRecord) {
   return {
     success: true,
@@ -115,12 +127,22 @@ export class TransactionsService {
     );
     this.logger.log(`Saved ${newTransactionsSaved} new transaction(s) for '${dto.account_name}'`);
 
-    const afterScrape = await this.transactionsRepository.findOneForValidate({
-      referenciaSuffix,
-      dateRange,
-      used: dto.get_used,
-      monto: dto.monto,
-    });
+    let afterScrape: TransactionRecord | null = null;
+    for (let attempt = 1; attempt <= POST_SCRAPE_LOOKUP_RETRIES; attempt++) {
+      afterScrape = await this.transactionsRepository.findOneForValidate({
+        referenciaSuffix,
+        dateRange,
+        used: dto.get_used,
+        monto: dto.monto,
+      });
+      if (afterScrape) break;
+      if (attempt < POST_SCRAPE_LOOKUP_RETRIES) {
+        this.logger.warn(
+          `Transaction not visible yet after scraping '${dto.account_name}' (attempt ${attempt}/${POST_SCRAPE_LOOKUP_RETRIES}) — retrying`,
+        );
+        await sleep(POST_SCRAPE_LOOKUP_DELAY_MS);
+      }
+    }
     if (!afterScrape) {
       throw new NotFoundException('Transaction not found after scraping.');
     }
