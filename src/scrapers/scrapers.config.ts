@@ -22,7 +22,6 @@ export const BDV_SELECTORS = {
   transactionRows: 'mat-row',
   transactionCell: 'mat-cell',
   nextPageButton: 'button.mat-paginator-navigation-next:not([disabled])',
-  navbar: '.navbar',
 } as const;
 
 export const BNC_URL = 'https://personas.bncenlinea.com/';

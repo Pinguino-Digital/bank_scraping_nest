@@ -50,7 +50,7 @@ export class BdvScraper implements IBankScraper {
   private async login(page: Page): Promise<boolean> {
     try {
       this.logger.log('Starting login process');
-      await page.goto(BDV_URL, { waitUntil: 'domcontentloaded' });
+      await this.gotoWithRetry(page, BDV_URL);
 
       const usernameField = page.locator(BDV_SELECTORS.usernameField).first();
       await usernameField.waitFor({ state: 'visible', timeout: 10_000 });
@@ -71,10 +71,12 @@ export class BdvScraper implements IBankScraper {
       }
 
       // Wait for the consolidated-position table — a much more meaningful
-      // "logged in" signal than the original's `body` selector.
+      // "logged in" signal than the original's `body` selector. BDV's
+      // dashboard can be slow to render under load, so give it more room
+      // than the rest of the login steps.
       await page.locator(BDV_SELECTORS.positionTable).first().waitFor({
         state: 'attached',
-        timeout: 15_000,
+        timeout: 25_000,
       });
 
       this.logger.log('Login successful');
@@ -82,6 +84,16 @@ export class BdvScraper implements IBankScraper {
     } catch (error) {
       this.logger.error(`Login failed: ${(error as Error).message}`);
       return false;
+    }
+  }
+
+  /** BDV's site occasionally stalls on the initial navigation — one retry absorbs that without failing the whole login. */
+  private async gotoWithRetry(page: Page, url: string): Promise<void> {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    } catch (error) {
+      this.logger.warn(`Navigation to ${url} timed out, retrying once: ${(error as Error).message}`);
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     }
   }
 
@@ -185,20 +197,24 @@ export class BdvScraper implements IBankScraper {
     try {
       // No page-level "Regresar" step is needed here: transaction detail is
       // viewed through the per-account modal (already closed in
-      // scrapeTransactions), so we're still on the main position-table page
-      // and the navbar's "Salir" is available directly.
-      await page.locator(BDV_SELECTORS.navbar).first().waitFor({ state: 'visible', timeout: 10_000 });
+      // scrapeTransactions), so we're still on the main position-table page.
+      // `.navbar` matches more than one element in this app (a
+      // responsive/mobile variant stays in the DOM but hidden) and `.first()`
+      // isn't guaranteed to land on the visible one, so target the "Salir"
+      // button directly across the page instead of gating on navbar
+      // visibility.
       this.logger.log('Attempting to logout');
-
-      const logoutButton = page
-        .locator(BDV_SELECTORS.navbar)
-        .getByRole('button', { name: /Salir/i })
-        .first();
+      const logoutButton = page.getByRole('button', { name: /Salir/i }).first();
       await logoutButton.waitFor({ state: 'visible', timeout: 10_000 });
       await logoutButton.click();
       this.logger.log('Logged out successfully');
     } catch (error) {
-      this.logger.error(`Failed to logout: ${(error as Error).message}`);
+      // Best-effort: the caller closes the browser connection right after
+      // this regardless, which ends the bank session either way. Log only
+      // the first line — the rest of Playwright's message is repeated
+      // locator-polling noise.
+      const message = (error as Error).message.split('\n')[0];
+      this.logger.warn(`Failed to logout (non-fatal): ${message}`);
     }
   }
 }
