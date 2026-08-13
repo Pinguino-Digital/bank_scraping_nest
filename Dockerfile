@@ -8,7 +8,10 @@ WORKDIR /app
 # uses the remote browser at runtime.
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 COPY package.json package-lock.json ./
-RUN npm ci
+# node:22-slim ships npm 10, which rejects lock files written by npm 11 (it
+# prunes peer-dependency entries npm 10 still expects). Match the npm most
+# devs run locally so `npm ci` stays in sync with the committed lock file.
+RUN npm i -g npm@11 && npm ci
 
 # ---- build: compile TypeScript ---------------------------------------------
 FROM node:22-slim AS build
@@ -21,7 +24,7 @@ RUN npm run build
 FROM node:22-slim AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm i -g npm@11 && npm ci --omit=dev
 
 # ---- runtime ----------------------------------------------------------------
 # Scraping happens against a remote browser (browserless/playwright-over-CDP),
