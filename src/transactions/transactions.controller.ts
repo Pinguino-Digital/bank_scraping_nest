@@ -23,6 +23,12 @@ export class TransactionsController {
   })
   @ApiOkResponse({ type: ValidateTransactionResponseDto })
   @ApiResponse({
+    status: 409,
+    description:
+      "Transaction exists but is already used (reason: 'already_used'). The `used` " +
+      'flag is global, so a bank transaction can only be consumed once across all projects.',
+  })
+  @ApiResponse({
     status: 429,
     description: 'This account was scraped less than 60s ago — retry after the cooldown.',
   })

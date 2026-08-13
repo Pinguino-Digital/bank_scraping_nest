@@ -82,9 +82,11 @@ export class TransactionsSupabaseRepository extends TransactionsRepository {
       .select('*')
       .like('referencia', `%${query.referenciaSuffix}`)
       .gte('fecha', query.dateRange.start.toISOString())
-      .lte('fecha', query.dateRange.end.toISOString())
-      .eq('used', query.used);
+      .lte('fecha', query.dateRange.end.toISOString());
 
+    if (query.used !== undefined) {
+      dbQuery = dbQuery.eq('used', query.used);
+    }
     if (query.monto !== undefined) {
       dbQuery = dbQuery.eq('monto', query.monto);
     }

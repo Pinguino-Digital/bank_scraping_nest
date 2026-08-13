@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -40,18 +41,19 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function formatValidateResponse(t: TransactionRecord) {
+function toValidateData(t: TransactionRecord) {
   return {
-    success: true,
-    data: {
-      referencia: t.referencia,
-      monto: t.monto,
-      tipo_movimieto: t.tipo,
-      descripcion: t.descripcion,
-      fecha: t.fecha,
-      used: t.used,
-    },
+    referencia: t.referencia,
+    monto: t.monto,
+    tipo_movimieto: t.tipo,
+    descripcion: t.descripcion,
+    fecha: t.fecha,
+    used: t.used,
   };
+}
+
+function formatValidateResponse(t: TransactionRecord) {
+  return { success: true, data: toValidateData(t) };
 }
 
 @Injectable()
@@ -96,18 +98,21 @@ export class TransactionsService {
 
     const referenciaSuffix = toReferenceSuffix(dto.reference);
 
+    // On the payment path (get_used=false) look up regardless of the `used`
+    // flag so an already-claimed row is *found* — that lets us reject a
+    // re-use with a clear 409 instead of the row being invisible and falling
+    // through to an ambiguous 404 + a needless bank scrape. When the caller
+    // explicitly wants an already-used row (get_used=true), keep filtering.
+    const lookupUsed = dto.get_used ? true : undefined;
+
     const existing = await this.transactionsRepository.findOneForValidate({
       referenciaSuffix,
       dateRange,
-      used: dto.get_used,
+      used: lookupUsed,
       monto: dto.monto,
     });
     if (existing) {
-      if (dto.set_used && !existing.used) {
-        await this.transactionsRepository.markUsed(existing.id);
-        existing.used = true;
-      }
-      return formatValidateResponse(existing);
+      return this.resolveMatch(existing, dto);
     }
 
     // Not found — scrape the account (serialized per account_name so two
@@ -132,7 +137,7 @@ export class TransactionsService {
       afterScrape = await this.transactionsRepository.findOneForValidate({
         referenciaSuffix,
         dateRange,
-        used: dto.get_used,
+        used: lookupUsed,
         monto: dto.monto,
       });
       if (afterScrape) break;
@@ -147,10 +152,34 @@ export class TransactionsService {
       throw new NotFoundException('Transaction not found after scraping.');
     }
 
-    if (dto.set_used && !afterScrape.used) {
-      await this.transactionsRepository.markUsed(afterScrape.id);
-      afterScrape.used = true;
+    return this.resolveMatch(afterScrape, dto);
+  }
+
+  /**
+   * Turns a matched transaction into the endpoint's response, enforcing the
+   * single-use rule that stops the same bank transaction from paying across
+   * different projects: the `used` flag is global (one transaction, one use
+   * system-wide), so on the payment path an already-used row is rejected
+   * with 409 rather than silently re-validated.
+   */
+  private async resolveMatch(t: TransactionRecord, dto: ValidateTransactionDto) {
+    // Payment path (get_used=false): if it's already used, it was claimed
+    // before — possibly by another project. Reject with a distinct 409 so
+    // the caller can show "ya utilizada" instead of confusing it with an
+    // invalid/nonexistent reference (404).
+    if (!dto.get_used && t.used) {
+      throw new ConflictException({
+        success: false,
+        reason: 'already_used',
+        message: 'Transaction already used.',
+        data: toValidateData(t),
+      });
     }
-    return formatValidateResponse(afterScrape);
+
+    if (dto.set_used && !t.used) {
+      await this.transactionsRepository.markUsed(t.id);
+      t.used = true;
+    }
+    return formatValidateResponse(t);
   }
 }
