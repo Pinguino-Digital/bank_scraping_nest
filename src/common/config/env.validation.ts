@@ -60,6 +60,22 @@ class EnvironmentVariables {
   @IsOptional()
   @IsNumberString()
   SCHEDULER_INTERVAL_SECONDS?: string;
+
+  @IsOptional()
+  @IsNumberString()
+  SUPABASE_FETCH_TIMEOUT_MS?: string;
+
+  @IsOptional()
+  @IsNumberString()
+  SUPABASE_FETCH_MAX_RETRIES?: string;
+
+  @IsOptional()
+  @IsBooleanString()
+  SUPABASE_WATCHDOG_ENABLED?: string;
+
+  @IsOptional()
+  @IsNumberString()
+  SUPABASE_WATCHDOG_THRESHOLD?: string;
 }
 
 export function validateEnv(config: Record<string, unknown>) {
