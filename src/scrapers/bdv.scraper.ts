@@ -87,13 +87,19 @@ export class BdvScraper implements IBankScraper {
     }
   }
 
-  /** BDV's site occasionally stalls on the initial navigation — one retry absorbs that without failing the whole login. */
+  /**
+   * BDV's site occasionally stalls on the initial navigation — one retry absorbs
+   * that without failing the whole login. Both attempts must fit inside
+   * browserless's per-session `TIMEOUT`, which kills the browser mid-flight when
+   * exceeded: at 45s each the retry was being cut off before it could finish,
+   * turning a recoverable stall into a dead session.
+   */
   private async gotoWithRetry(page: Page, url: string): Promise<void> {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     } catch (error) {
       this.logger.warn(`Navigation to ${url} timed out, retrying once: ${(error as Error).message}`);
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     }
   }
 
