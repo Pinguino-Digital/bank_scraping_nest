@@ -83,7 +83,56 @@ export class BdvScraper implements IBankScraper {
       return true;
     } catch (error) {
       this.logger.error(`Login failed: ${(error as Error).message}`);
+      await this.dumpPageState(page, 'login');
       return false;
+    }
+  }
+
+  /**
+   * Log what the page actually shows when a step times out. Without this we
+   * only learn that a selector never matched, not what BDV put on screen
+   * instead — an active-session notice, an error page, or a redirect all look
+   * identical from the timeout alone.
+   *
+   * Diagnostics must never mask the failure they describe, so every step is
+   * best-effort and the whole thing is wrapped: a closed page here should not
+   * turn a timeout into a different error.
+   */
+  /**
+   * The logout dump runs while logged in, so the page text carries account
+   * numbers and balances. Railway's logs are not the place for those: keep
+   * enough of each number to recognise a layout, drop the rest.
+   */
+  private redact(text: string): string {
+    return text.replace(/\d[\d.,]{3,}/g, '***');
+  }
+
+  private async dumpPageState(page: Page, step: string): Promise<void> {
+    try {
+      const url = page.url();
+      const title = await page.title().catch(() => '<unavailable>');
+      const text = this.redact(
+        ((await page.locator('body').innerText().catch(() => '')) || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 600),
+      );
+      // Names of the controls actually on screen — this is what a stale
+      // logout/continue selector needs in order to be corrected.
+      const buttons = await page
+        .getByRole('button')
+        .allInnerTexts()
+        .catch(() => [] as string[]);
+      const labels = buttons
+        .map((b) => b.replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 15);
+
+      this.logger.warn(`[diag:${step}] url=${url} title=${JSON.stringify(title)}`);
+      this.logger.warn(`[diag:${step}] buttons=${JSON.stringify(labels)}`);
+      this.logger.warn(`[diag:${step}] body=${JSON.stringify(text)}`);
+    } catch (error) {
+      this.logger.warn(`[diag:${step}] unavailable: ${(error as Error).message.split('\n')[0]}`);
     }
   }
 
@@ -221,6 +270,10 @@ export class BdvScraper implements IBankScraper {
       // locator-polling noise.
       const message = (error as Error).message.split('\n')[0];
       this.logger.warn(`Failed to logout (non-fatal): ${message}`);
+      // This branch is currently hit on every run, which leaves the session
+      // open server-side; the dump names the control that should have been
+      // clicked.
+      await this.dumpPageState(page, 'logout');
     }
   }
 }
