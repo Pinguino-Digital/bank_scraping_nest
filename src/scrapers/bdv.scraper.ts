@@ -36,6 +36,8 @@ export class BdvScraper implements IBankScraper {
         return [];
       }
 
+      await this.dismissBlockingOverlay(page);
+
       const transactions = await this.scrapeTransactions(page);
       await this.logout(page);
       return transactions;
@@ -149,6 +151,52 @@ export class BdvScraper implements IBankScraper {
     } catch (error) {
       this.logger.warn(`Navigation to ${url} timed out, retrying once: ${(error as Error).message}`);
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    }
+  }
+
+  /**
+   * BDV occasionally throws up a full-screen promo/greeting dialog right
+   * after login — e.g. the "¡Feliz cumpleaños!" modal. It's a CDK overlay
+   * with NO close button that intercepts pointer events on the whole page,
+   * so every click afterwards (account rows, "Salir") times out until it's
+   * gone. It isn't `disableClose`, so we dismiss it best-effort: press
+   * Escape, then click an empty screen corner (the overlay backdrop).
+   *
+   * We deliberately click a BOTTOM corner — the top corners hold "Salir"
+   * (logout) and the menu, and a stray click there would end the session.
+   * Runs unconditionally after login and is a no-op when no overlay is
+   * present, so it's safe on the normal path.
+   */
+  private async dismissBlockingOverlay(page: Page): Promise<void> {
+    try {
+      const overlay = page
+        .locator('.cdk-overlay-backdrop, mat-dialog-container')
+        .first();
+      if ((await overlay.count()) === 0) return;
+      if (!(await overlay.isVisible().catch(() => false))) return;
+
+      this.logger.log('Blocking overlay detected after login — dismissing');
+
+      // Escape closes most mat-dialogs outright.
+      await page.keyboard.press('Escape').catch(() => undefined);
+
+      // Fall back to clicking the backdrop at an empty bottom-left corner.
+      const viewport = page.viewportSize();
+      if (viewport) {
+        await page.mouse
+          .click(8, viewport.height - 8)
+          .catch(() => undefined);
+      }
+
+      // Let it animate out; don't fail if it lingers — the account-row
+      // clicks below will surface any real problem soon enough.
+      await overlay
+        .waitFor({ state: 'hidden', timeout: 5_000 })
+        .catch(() => undefined);
+    } catch (error) {
+      this.logger.warn(
+        `Overlay dismiss (non-fatal): ${(error as Error).message}`,
+      );
     }
   }
 
