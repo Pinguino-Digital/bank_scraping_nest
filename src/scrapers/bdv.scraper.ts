@@ -1,8 +1,31 @@
 import { Logger } from '@nestjs/common';
-import { Browser, Page } from 'playwright-core';
+import { Browser, Locator, Page } from 'playwright-core';
 import { BrowserService } from './browser.service';
 import { IBankScraper, RawTransaction } from './scraper.interface';
-import { BDV_SELECTORS, BDV_URL, DEFAULT_MAX_PAGES } from './scrapers.config';
+import { ScrapeFailureReason, ScraperUnavailableError } from './scraper.errors';
+import {
+  ACTIVE_SESSION_RETRY_WAIT_MS,
+  BDV_ACTIVE_SESSION_TEXT,
+  BDV_BUTTON_NAMES,
+  BDV_SELECTORS,
+  BDV_URL,
+  DEFAULT_MAX_PAGES,
+  RETRY_RUN_COST_MS,
+  SESSION_BUDGET_MS,
+} from './scrapers.config';
+
+/** How long each individual login step may take before it counts as stalled. */
+const LOGIN_STEP_TIMEOUT_MS = 10_000;
+/** Gap between checks while waiting to see how BDV answered the username step. */
+const LOGIN_POLL_INTERVAL_MS = 400;
+/** How long the navigation drawer gets to slide open and render "Salir". */
+const DRAWER_OPEN_TIMEOUT_MS = 5_000;
+/** How long to let a logout-confirmation dialog appear before assuming there isn't one. */
+const LOGOUT_DIALOG_TIMEOUT_MS = 1_500;
+/** How long to wait for the login form to come back, which is what proves the logout landed. */
+const LOGOUT_VERIFY_TIMEOUT_MS = 15_000;
+/** Shared wording so the API message and the logs name the same condition. */
+const ACTIVE_SESSION_MESSAGE = 'BDV refused login: a previous session is still open';
 
 /**
  * Port of `scrapping_bank/scraper_vzla.py` (`BankScraper`) — Banco de
@@ -16,6 +39,14 @@ import { BDV_SELECTORS, BDV_URL, DEFAULT_MAX_PAGES } from './scrapers.config';
 export class BdvScraper implements IBankScraper {
   private readonly logger = new Logger(BdvScraper.name);
 
+  /**
+   * When this run's browser session must be finished by. browserless kills
+   * the connection at its own `CONNECTION_TIMEOUT` with no warning, so any
+   * retry has to check there's room for it first rather than discovering
+   * mid-flight that the browser is gone.
+   */
+  private sessionDeadline = Number.POSITIVE_INFINITY;
+
   constructor(
     private readonly browserService: BrowserService,
     private readonly username: string,
@@ -25,22 +56,25 @@ export class BdvScraper implements IBankScraper {
 
   async scrapeAndReturn(): Promise<RawTransaction[]> {
     let browser: Browser | undefined;
+    this.sessionDeadline = Date.now() + SESSION_BUDGET_MS;
     try {
       browser = await this.browserService.connect();
       const context = await this.browserService.createStealthContext(browser);
       const page = await context.newPage();
 
-      const loggedIn = await this.login(page);
-      if (!loggedIn) {
-        this.logger.error('BDV login failed');
-        return [];
-      }
+      await this.loginOrThrow(page);
 
       await this.dismissBlockingOverlay(page);
 
-      const transactions = await this.scrapeTransactions(page);
-      await this.logout(page);
-      return transactions;
+      // Once logged in, the logout has to run on every exit path. A scrape
+      // that throws still left a live session behind on the bank's side, so
+      // it cannot be allowed to skip the one step that ends it. `logout`
+      // swallows its own failures, so it never masks a scrape error.
+      try {
+        return await this.scrapeTransactions(page);
+      } finally {
+        await this.logout(page);
+      }
     } finally {
       if (browser) {
         await browser.close();
@@ -49,23 +83,81 @@ export class BdvScraper implements IBankScraper {
     }
   }
 
-  private async login(page: Page): Promise<boolean> {
+  /**
+   * Logs in, retrying once when BDV refuses because a previous session is
+   * still open server-side, and throwing rather than reporting failure as an
+   * empty result set — a login that never happened is an outage, and callers
+   * have to be able to tell that apart from "no such transaction".
+   */
+  private async loginOrThrow(page: Page): Promise<void> {
+    const failure = await this.login(page);
+    if (failure === null) return;
+    if (failure !== 'active_session') {
+      throw new ScraperUnavailableError('BDV', failure, 'BDV login failed');
+    }
+
+    // The session holder is most often a scrape that is seconds from
+    // finishing and logging out, so one short-delayed retry is worth trying
+    // — but only while the budget still covers the retry *and* the scrape
+    // and logout that follow it. Overrunning would have browserless kill the
+    // browser mid-run, stranding an open bank session: the very thing this
+    // is trying to prevent, and a strictly worse failure than reporting now.
+    const remainingMs = this.sessionDeadline - Date.now();
+    if (remainingMs < ACTIVE_SESSION_RETRY_WAIT_MS + RETRY_RUN_COST_MS) {
+      this.logger.error(
+        `BDV refused login (active session) and only ${Math.round(remainingMs / 1000)}s ` +
+          'of session budget remain — not retrying',
+      );
+      throw new ScraperUnavailableError('BDV', 'active_session', ACTIVE_SESSION_MESSAGE);
+    }
+
+    this.logger.warn(
+      `BDV refused login (active session) — retrying once in ${ACTIVE_SESSION_RETRY_WAIT_MS / 1000}s`,
+    );
+    await page.waitForTimeout(ACTIVE_SESSION_RETRY_WAIT_MS);
+
+    const retryFailure = await this.login(page);
+    if (retryFailure === null) return;
+    throw new ScraperUnavailableError(
+      'BDV',
+      retryFailure,
+      retryFailure === 'active_session' ? ACTIVE_SESSION_MESSAGE : 'BDV login failed',
+    );
+  }
+
+  /** Returns `null` on success, or why the login could not be completed. */
+  private async login(page: Page): Promise<ScrapeFailureReason | null> {
     try {
       this.logger.log('Starting login process');
       await this.gotoWithRetry(page, BDV_URL);
 
       const usernameField = page.locator(BDV_SELECTORS.usernameField).first();
-      await usernameField.waitFor({ state: 'visible', timeout: 10_000 });
+      await usernameField.waitFor({ state: 'visible', timeout: LOGIN_STEP_TIMEOUT_MS });
       await usernameField.fill(this.username);
 
       await page.locator(BDV_SELECTORS.loginButton).first().click();
 
+      // BDV answers the username step one of two ways: the password modal,
+      // or the same form re-rendered with "Cliente tiene una sesion activa".
+      // Waiting only for the password field spent the full timeout on the
+      // second case and then reported it as a generic login failure, hiding
+      // the single most common reason logins fail here.
+      const outcome = await this.awaitUsernameStepOutcome(page);
+      if (outcome === 'active_session') {
+        this.logger.warn('Login rejected: BDV reports an active session for this client');
+        return 'active_session';
+      }
+      if (outcome === 'timeout') {
+        throw new Error(
+          `Neither the password field nor an active-session notice appeared within ${LOGIN_STEP_TIMEOUT_MS}ms`,
+        );
+      }
+
       const passwordField = page.locator(BDV_SELECTORS.passwordField).first();
-      await passwordField.waitFor({ state: 'visible', timeout: 10_000 });
       await passwordField.fill(this.password);
 
       const continueButton = page.locator(BDV_SELECTORS.continueButton).first();
-      await continueButton.waitFor({ state: 'visible', timeout: 10_000 });
+      await continueButton.waitFor({ state: 'visible', timeout: LOGIN_STEP_TIMEOUT_MS });
       try {
         await continueButton.click();
       } catch {
@@ -82,12 +174,36 @@ export class BdvScraper implements IBankScraper {
       });
 
       this.logger.log('Login successful');
-      return true;
+      return null;
     } catch (error) {
-      this.logger.error(`Login failed: ${(error as Error).message}`);
+      this.logger.error(`Login failed: ${(error as Error).message.split('\n')[0]}`);
       await this.dumpPageState(page, 'login');
-      return false;
+      return 'login_failed';
     }
+  }
+
+  /**
+   * Resolves as soon as BDV commits to an answer for the username step.
+   * Polled rather than raced: `Promise.race` over two `waitFor`s leaves the
+   * loser rejecting into nothing once the winner settles, and the loser
+   * failing *first* (a closed page, say) would decide the race wrongly.
+   *
+   * The password field is checked first each round so that a notice left
+   * over from a previous attempt can never outvote a login that did advance.
+   */
+  private async awaitUsernameStepOutcome(
+    page: Page,
+  ): Promise<'password' | 'active_session' | 'timeout'> {
+    const passwordField = page.locator(BDV_SELECTORS.passwordField).first();
+    const activeSessionNotice = page.getByText(BDV_ACTIVE_SESSION_TEXT).first();
+    const deadline = Date.now() + LOGIN_STEP_TIMEOUT_MS;
+
+    while (Date.now() < deadline) {
+      if (await passwordField.isVisible().catch(() => false)) return 'password';
+      if (await activeSessionNotice.isVisible().catch(() => false)) return 'active_session';
+      await page.waitForTimeout(LOGIN_POLL_INTERVAL_MS);
+    }
+    return 'timeout';
   }
 
   /**
@@ -109,6 +225,17 @@ export class BdvScraper implements IBankScraper {
     return text.replace(/\d[\d.,]{3,}/g, '***');
   }
 
+  private async controlLabels(page: Page, role: 'button' | 'link'): Promise<string[]> {
+    const texts = await page
+      .getByRole(role)
+      .allInnerTexts()
+      .catch(() => [] as string[]);
+    return texts
+      .map((t) => t.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 15);
+  }
+
   private async dumpPageState(page: Page, step: string): Promise<void> {
     try {
       const url = page.url();
@@ -121,17 +248,14 @@ export class BdvScraper implements IBankScraper {
       );
       // Names of the controls actually on screen — this is what a stale
       // logout/continue selector needs in order to be corrected.
-      const buttons = await page
-        .getByRole('button')
-        .allInnerTexts()
-        .catch(() => [] as string[]);
-      const labels = buttons
-        .map((b) => b.replace(/\s+/g, ' ').trim())
-        .filter(Boolean)
-        .slice(0, 15);
+      const labels = await this.controlLabels(page, 'button');
+      // Links too: a control rendered as an anchor is invisible in a
+      // button-only dump, which is indistinguishable from it not existing.
+      const links = await this.controlLabels(page, 'link');
 
       this.logger.warn(`[diag:${step}] url=${url} title=${JSON.stringify(title)}`);
       this.logger.warn(`[diag:${step}] buttons=${JSON.stringify(labels)}`);
+      this.logger.warn(`[diag:${step}] links=${JSON.stringify(links)}`);
       this.logger.warn(`[diag:${step}] body=${JSON.stringify(text)}`);
     } catch (error) {
       this.logger.warn(`[diag:${step}] unavailable: ${(error as Error).message.split('\n')[0]}`);
@@ -162,8 +286,9 @@ export class BdvScraper implements IBankScraper {
    * gone. It isn't `disableClose`, so we dismiss it best-effort: press
    * Escape, then click an empty screen corner (the overlay backdrop).
    *
-   * We deliberately click a BOTTOM corner — the top corners hold "Salir"
-   * (logout) and the menu, and a stray click there would end the session.
+   * We deliberately click a BOTTOM corner — the top corners hold the menu
+   * toggles (and, once opened, the drawer holding "Salir"), and a stray
+   * click there would end the session before anything has been scraped.
    * Runs unconditionally after login and is a no-op when no overlay is
    * present, so it's safe on the normal path.
    */
@@ -231,8 +356,14 @@ export class BdvScraper implements IBankScraper {
       this.logger.log(`Scraped ${transactions.length} transactions`);
       return transactions;
     } catch (error) {
-      this.logger.error(`Transaction scraping failed: ${(error as Error).message}`);
-      return [];
+      // Per-row failures above stay non-fatal — partial data is still data.
+      // Reaching here means the table itself could not be read, which is the
+      // same "couldn't look" condition as a failed login and must not be
+      // reported to callers as an empty result set.
+      const message = (error as Error).message.split('\n')[0];
+      this.logger.error(`Transaction scraping failed: ${message}`);
+      await this.dumpPageState(page, 'scrape');
+      throw new ScraperUnavailableError('BDV', 'scrape_failed', `BDV scrape failed: ${message}`);
     }
   }
 
@@ -296,32 +427,109 @@ export class BdvScraper implements IBankScraper {
     return transactions;
   }
 
+  /**
+   * Ends the session on BDV's side. Closing the browser afterwards is *not*
+   * a substitute: that only drops the client end, while the bank keeps the
+   * session open until its own inactivity timer expires — and refuses the
+   * next login with "Cliente tiene una sesion activa" until it does. Every
+   * successful scrape was sabotaging the following one this way.
+   */
   private async logout(page: Page): Promise<void> {
     try {
       // No page-level "Regresar" step is needed here: transaction detail is
       // viewed through the per-account modal (already closed in
       // scrapeTransactions), so we're still on the main position-table page.
-      // `.navbar` matches more than one element in this app (a
-      // responsive/mobile variant stays in the DOM but hidden) and `.first()`
-      // isn't guaranteed to land on the visible one, so target the "Salir"
-      // button directly across the page instead of gating on navbar
-      // visibility.
       this.logger.log('Attempting to logout');
-      const logoutButton = page.getByRole('button', { name: /Salir/i }).first();
-      await logoutButton.waitFor({ state: 'visible', timeout: 10_000 });
+      const logoutButton = await this.revealLogoutButton(page);
       await logoutButton.click();
-      this.logger.log('Logged out successfully');
+      await this.confirmLogoutIfPrompted(page);
+
+      // A click is not a logout. The only thing that proves the session
+      // ended is being handed the login form back, so wait for that rather
+      // than assuming the click did what its label says.
+      await page
+        .locator(BDV_SELECTORS.usernameField)
+        .first()
+        .waitFor({ state: 'visible', timeout: LOGOUT_VERIFY_TIMEOUT_MS });
+
+      this.logger.log('Logout successful');
     } catch (error) {
-      // Best-effort: the caller closes the browser connection right after
-      // this regardless, which ends the bank session either way. Log only
-      // the first line — the rest of Playwright's message is repeated
-      // locator-polling noise.
       const message = (error as Error).message.split('\n')[0];
-      this.logger.warn(`Failed to logout (non-fatal): ${message}`);
-      // This branch is currently hit on every run, which leaves the session
-      // open server-side; the dump names the control that should have been
-      // clicked.
+      // Loud on purpose. A logout that fails quietly leaves the session open
+      // and the symptom surfaces minutes later somewhere else entirely, as
+      // the *next* login being refused — which is exactly how this went
+      // undiagnosed. The dump names the controls actually on screen.
+      this.logger.error(`Failed to logout — BDV session may stay open: ${message}`);
       await this.dumpPageState(page, 'logout');
     }
+  }
+
+  /**
+   * "Salir" lives inside the collapsed navigation drawer, so it has to be
+   * opened first — waiting for the button on the bare position-consolidated
+   * page only ever timed out, because it isn't rendered there at all.
+   *
+   * The button is still probed directly first, cheaply, in case a layout
+   * change puts it back on the shell. Failing that, each visible `menu`
+   * toggle is tried in turn: the desktop and responsive variants are both in
+   * the DOM and only one of them is live at any viewport.
+   */
+  private async revealLogoutButton(page: Page): Promise<Locator> {
+    // Matched as button *or* link: the drawer's markup has never been
+    // observed (it was never opened), and an anchor styled as a menu item is
+    // just as likely as a <button> here. Getting the role wrong would look
+    // exactly like the bug being fixed, so don't bet on one.
+    const logoutButton = page
+      .getByRole('button', { name: BDV_BUTTON_NAMES.logout })
+      .or(page.getByRole('link', { name: BDV_BUTTON_NAMES.logout }))
+      .first();
+    if (await logoutButton.isVisible().catch(() => false)) return logoutButton;
+
+    const toggles = page.getByRole('button', { name: BDV_BUTTON_NAMES.menu });
+    const toggleCount = await toggles.count();
+    for (let i = 0; i < toggleCount; i++) {
+      const toggle = toggles.nth(i);
+      if (!(await toggle.isVisible().catch(() => false))) continue;
+
+      await toggle.click().catch(() => undefined);
+      try {
+        await logoutButton.waitFor({ state: 'visible', timeout: DRAWER_OPEN_TIMEOUT_MS });
+        this.logger.log('Opened navigation drawer to reach "Salir"');
+        return logoutButton;
+      } catch {
+        // Capture what the drawer actually rendered while it is still open.
+        // The existing failure dump ran against the *closed* page, which is
+        // why it only ever showed the shell and never named "Salir".
+        await this.dumpPageState(page, `logout-drawer-${i}`);
+        // Wrong toggle, or it opened something else — put it back so the
+        // next candidate starts from the same state this one did.
+        await toggle.click().catch(() => undefined);
+      }
+    }
+
+    throw new Error(
+      `"Salir" never became visible, with or without the navigation drawer open (${toggleCount} menu toggle(s) tried)`,
+    );
+  }
+
+  /**
+   * BDV may ask to confirm before ending the session. Best-effort by design:
+   * when no dialog appears this is a no-op, and when one does, it's the
+   * verification step in `logout` — not this click — that decides whether
+   * the logout actually landed.
+   */
+  private async confirmLogoutIfPrompted(page: Page): Promise<void> {
+    const dialog = page.locator(BDV_SELECTORS.modalContainer).first();
+    await dialog
+      .waitFor({ state: 'visible', timeout: LOGOUT_DIALOG_TIMEOUT_MS })
+      .catch(() => undefined);
+    if (!(await dialog.isVisible().catch(() => false))) return;
+
+    this.logger.log('Logout confirmation dialog shown — confirming');
+    await dialog
+      .locator('button[type="submit"]')
+      .first()
+      .click()
+      .catch(() => undefined);
   }
 }

@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { Browser, Page } from 'playwright-core';
 import { BrowserService } from './browser.service';
 import { IBankScraper, RawTransaction } from './scraper.interface';
+import { ScraperUnavailableError } from './scraper.errors';
 import { BNC_LAST25_URL, BNC_SELECTORS, BNC_URL, DEFAULT_MAX_PAGES } from './scrapers.config';
 
 /**
@@ -34,14 +35,20 @@ export class BncScraper implements IBankScraper {
 
       const loggedIn = await this.login(page);
       if (!loggedIn) {
+        // Throw rather than return `[]`: callers must be able to tell "the
+        // bank was unreachable" from "the transaction isn't there".
         this.logger.error('BNC login failed');
-        return [];
+        throw new ScraperUnavailableError('BNC', 'login_failed', 'BNC login failed');
       }
 
       await page.waitForTimeout(3_000);
-      const transactions = await this.scrapeTransactions(page);
-      await this.logout(page);
-      return transactions;
+      // Logged in from here on, so the logout must run on every exit path —
+      // including a scrape that throws — or the session outlives the run.
+      try {
+        return await this.scrapeTransactions(page);
+      } finally {
+        await this.logout(page);
+      }
     } finally {
       if (browser) {
         await browser.close();
@@ -164,8 +171,11 @@ export class BncScraper implements IBankScraper {
       this.logger.log(`Scraped ${transactions.length} transactions`);
       return transactions;
     } catch (error) {
-      this.logger.error(`Transaction scraping failed: ${(error as Error).message}`);
-      return [];
+      // Per-row failures above stay non-fatal. Reaching here means the table
+      // itself could not be read — "couldn't look", not "nothing there".
+      const message = (error as Error).message.split('\n')[0];
+      this.logger.error(`Transaction scraping failed: ${message}`);
+      throw new ScraperUnavailableError('BNC', 'scrape_failed', `BNC scrape failed: ${message}`);
     }
   }
 
@@ -189,9 +199,14 @@ export class BncScraper implements IBankScraper {
         { timeout: 10_000 },
       );
       await page.waitForTimeout(5_000);
-      this.logger.log('Logged out successfully');
+      this.logger.log('Logout successful');
     } catch (error) {
-      this.logger.error(`Failed to logout: ${(error as Error).message}`);
+      // Non-fatal (the transactions were already scraped) but never silent:
+      // an unclosed session is what refuses the *next* login, and that
+      // symptom surfaces far from its cause.
+      this.logger.error(
+        `Failed to logout — BNC session may stay open: ${(error as Error).message.split('\n')[0]}`,
+      );
     }
   }
 }

@@ -24,6 +24,54 @@ export const BDV_SELECTORS = {
   nextPageButton: 'button.mat-paginator-navigation-next:not([disabled])',
 } as const;
 
+/**
+ * BDV's app shell renders its chrome as Angular Material buttons with no
+ * stable id or class, so these are matched by accessible name instead of
+ * CSS. `menu` is the mat-icon ligature text of the drawer toggle (there are
+ * two in the DOM — a desktop and a responsive variant — and only one is
+ * visible at a time). "Salir" lives *inside* that drawer: it is not visible
+ * on the position-consolidated page until the drawer is opened, which is why
+ * waiting for it directly only ever timed out.
+ */
+export const BDV_BUTTON_NAMES = {
+  menu: /^menu$/i,
+  logout: /Salir/i,
+} as const;
+
+/**
+ * Shown on the login form when BDV still holds a session for this client
+ * server-side ("Cliente tiene una sesion activa" — unaccented, as the bank
+ * spells it). Matched case-insensitively on a normalised substring so a
+ * change of wording around it doesn't break detection.
+ */
+export const BDV_ACTIVE_SESSION_TEXT = /sesi[oó]n activa/i;
+
+/**
+ * Wall-clock budget for one browser session, held under browserless's
+ * `CONNECTION_TIMEOUT` (180s in production) — it kills the browser mid-flight
+ * when exceeded, turning a recoverable failure into a dead session. A retry
+ * is only started when its worst case still fits inside what's left.
+ */
+export const SESSION_BUDGET_MS = 150_000;
+
+/**
+ * Budget that must remain before a login retry is worth starting. It covers
+ * the whole remainder of the run — the second login *plus* the scrape and
+ * logout that still have to follow it — not just the login itself. Sized
+ * from typical step timings with headroom rather than from every timeout
+ * maxing out at once: if they all did, the run is failing regardless.
+ */
+export const RETRY_RUN_COST_MS = 80_000;
+
+/**
+ * How long to wait before retrying a login BDV rejected for an active
+ * session. Short on purpose: this only helps when the holder is a scrape
+ * that is about to finish and log out, and a longer wait would eat the
+ * session budget without clearing a genuinely stuck server-side session
+ * (those expire on the bank's own inactivity timer, minutes later).
+ */
+export const ACTIVE_SESSION_RETRY_WAIT_MS = 8_000;
+
 export const BNC_URL = 'https://personas.bncenlinea.com/';
 export const BNC_LAST25_URL = 'https://personas.bncenlinea.com/Accounts/Transactions/Last25';
 

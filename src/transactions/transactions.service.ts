@@ -1,9 +1,11 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { TransactionsRepository } from './transactions.repository';
 import { ListTransactionsDto } from './dto/list-transactions.dto';
@@ -11,6 +13,7 @@ import { ValidateTransactionDto } from './dto/validate-transaction.dto';
 import { AccountsService } from '../accounts/accounts.service';
 import { ScraperFactory } from '../scrapers/scraper.factory';
 import { AccountLockService } from '../scrapers/account-lock.service';
+import { ScraperUnavailableError } from '../scrapers/scraper.errors';
 import { parseQueryDateToDayRange } from '../scrapers/date.util';
 import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from './transaction-mapper.util';
@@ -119,17 +122,40 @@ export class TransactionsService {
     // concurrent requests for the same account don't scrape twice at once).
     const account = await this.accountsService.getDecryptedByName(dto.account_name);
 
-    const newTransactionsSaved = await this.accountLock.withCooldownLock(
-      dto.account_name,
-      SCRAPE_COOLDOWN_MS,
-      async () => {
-        this.logger.log(`Scraping account '${dto.account_name}' (${account.bank}) on demand`);
-        const scraper = this.scraperFactory.create(account);
-        const raw = await scraper.scrapeAndReturn();
-        const parsed = mapRawTransactions(raw, account.bank, account.accountName);
-        return this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
-      },
-    );
+    let newTransactionsSaved: number;
+    try {
+      newTransactionsSaved = await this.accountLock.withCooldownLock(
+        dto.account_name,
+        SCRAPE_COOLDOWN_MS,
+        async () => {
+          this.logger.log(`Scraping account '${dto.account_name}' (${account.bank}) on demand`);
+          const scraper = this.scraperFactory.create(account);
+          const raw = await scraper.scrapeAndReturn();
+          const parsed = mapRawTransactions(raw, account.bank, account.accountName);
+          return this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
+        },
+      );
+    } catch (error) {
+      // A scrape that couldn't run is not evidence about the transaction.
+      // Answering 404 here told callers "that payment doesn't exist" when
+      // the truth was "the bank was unreachable" — opposite conclusions,
+      // one retryable and one not. Anything else (e.g. the 429 cooldown)
+      // is already a deliberate answer and propagates untouched.
+      if (error instanceof ScraperUnavailableError) {
+        this.logger.error(
+          `Scrape of '${dto.account_name}' failed (${error.reason}) — reporting 503: ${error.message}`,
+        );
+        throw new ServiceUnavailableException({
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          success: false,
+          reason: error.reason,
+          message:
+            `Could not reach ${error.bank} to check this transaction — ` +
+            'its status is unknown, not confirmed absent. Retry shortly.',
+        });
+      }
+      throw error;
+    }
     this.logger.log(`Saved ${newTransactionsSaved} new transaction(s) for '${dto.account_name}'`);
 
     let afterScrape: TransactionRecord | null = null;
@@ -149,6 +175,8 @@ export class TransactionsService {
       }
     }
     if (!afterScrape) {
+      // Reached only when the scrape genuinely succeeded, so this now means
+      // what it says: we looked, and the transaction is not there.
       throw new NotFoundException('Transaction not found after scraping.');
     }
 
