@@ -35,8 +35,31 @@ export const BDV_SELECTORS = {
  */
 export const BDV_BUTTON_NAMES = {
   menu: /^menu$/i,
-  logout: /Salir/i,
 } as const;
+
+/**
+ * Where "Salir" actually lives, confirmed by [diag:logout-probe] against
+ * production: `<a class="menu-list-item mat-list-item">Salir</a>`, a sidenav
+ * item inside the `mat-sidenav`.
+ *
+ * It is an <a> with no href, so it has no implicit ARIA role — neither
+ * `getByRole('button')` nor `getByRole('link')` can see it. That is why
+ * every attempt to locate it by role failed, and why the button dumps that
+ * were supposed to diagnose the problem never listed it either.
+ *
+ * Ordered most specific first; the first selector that matches anything
+ * wins, so document order can't hand us the wrong "Salir" (a second, hidden
+ * one exists in a mat-button elsewhere in the shell).
+ */
+export const BDV_LOGOUT_CONTROLS = [
+  'a.menu-list-item',
+  'a.mat-list-item',
+  '[mat-list-item]',
+  'button',
+] as const;
+
+/** Anchored: these selectors match leaf controls, so the whole label is "Salir". */
+export const BDV_LOGOUT_TEXT = /^\s*Salir\s*$/i;
 
 /**
  * Shown on the login form when BDV still holds a session for this client

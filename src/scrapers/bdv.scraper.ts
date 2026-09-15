@@ -7,6 +7,8 @@ import {
   ACTIVE_SESSION_RETRY_WAIT_MS,
   BDV_ACTIVE_SESSION_TEXT,
   BDV_BUTTON_NAMES,
+  BDV_LOGOUT_CONTROLS,
+  BDV_LOGOUT_TEXT,
   BDV_SELECTORS,
   BDV_URL,
   DEFAULT_MAX_PAGES,
@@ -18,8 +20,8 @@ import {
 const LOGIN_STEP_TIMEOUT_MS = 10_000;
 /** Gap between checks while waiting to see how BDV answered the username step. */
 const LOGIN_POLL_INTERVAL_MS = 400;
-/** How long the navigation drawer gets to slide open and render "Salir". */
-const DRAWER_OPEN_TIMEOUT_MS = 5_000;
+/** How long to let the navigation drawer settle after toggling it. */
+const DRAWER_SETTLE_MS = 500;
 /** How long to let a logout-confirmation dialog appear before assuming there isn't one. */
 const LOGOUT_DIALOG_TIMEOUT_MS = 1_500;
 /** How long to wait for the login form to come back, which is what proves the logout landed. */
@@ -503,8 +505,8 @@ export class BdvScraper implements IBankScraper {
       // viewed through the per-account modal (already closed in
       // scrapeTransactions), so we're still on the main position-table page.
       this.logger.log('Attempting to logout');
-      const logoutButton = await this.revealLogoutButton(page);
-      await logoutButton.click();
+      const control = await this.findLogoutControl(page);
+      await this.clickLogoutControl(page, control);
       await this.confirmLogoutIfPrompted(page);
 
       // A click is not a logout. The only thing that proves the session
@@ -521,7 +523,7 @@ export class BdvScraper implements IBankScraper {
       // Loud on purpose. A logout that fails quietly leaves the session open
       // and the symptom surfaces minutes later somewhere else entirely, as
       // the *next* login being refused — which is exactly how this went
-      // undiagnosed. The dump names the controls actually on screen.
+      // undiagnosed.
       this.logger.error(`Failed to logout — BDV session may stay open: ${message}`);
       await this.dumpPageState(page, 'logout');
       await this.dumpLogoutCandidates(page);
@@ -529,51 +531,58 @@ export class BdvScraper implements IBankScraper {
   }
 
   /**
-   * "Salir" lives inside the collapsed navigation drawer, so it has to be
-   * opened first — waiting for the button on the bare position-consolidated
-   * page only ever timed out, because it isn't rendered there at all.
-   *
-   * The button is still probed directly first, cheaply, in case a layout
-   * change puts it back on the shell. Failing that, each visible `menu`
-   * toggle is tried in turn: the desktop and responsive variants are both in
-   * the DOM and only one of them is live at any viewport.
+   * Resolves "Salir" by selector rather than by role — see
+   * BDV_LOGOUT_CONTROLS for why no role lookup can find it. Selectors are
+   * tried in order so the sidenav item wins over the second, unrelated
+   * "Salir" that also exists in the shell.
    */
-  private async revealLogoutButton(page: Page): Promise<Locator> {
-    // Matched as button *or* link: the drawer's markup has never been
-    // observed (it was never opened), and an anchor styled as a menu item is
-    // just as likely as a <button> here. Getting the role wrong would look
-    // exactly like the bug being fixed, so don't bet on one.
-    const logoutButton = page
-      .getByRole('button', { name: BDV_BUTTON_NAMES.logout })
-      .or(page.getByRole('link', { name: BDV_BUTTON_NAMES.logout }))
-      .first();
-    if (await logoutButton.isVisible().catch(() => false)) return logoutButton;
+  private async findLogoutControl(page: Page): Promise<Locator> {
+    for (const selector of BDV_LOGOUT_CONTROLS) {
+      const control = page.locator(selector).filter({ hasText: BDV_LOGOUT_TEXT }).first();
+      if ((await control.count()) > 0) return control;
+    }
+    throw new Error('no "Salir" control found in the DOM under any known selector');
+  }
 
+  /**
+   * With the sidenav collapsed, "Salir" is in the DOM and laid out but not
+   * *visible*, so Playwright's actionability checks never pass and a normal
+   * click waits until it times out. Try the honest routes first, then fall
+   * back to dispatching the click on the element itself: Angular's (click)
+   * binding fires regardless of CSS visibility, whereas a synthetic mouse
+   * click at its coordinates would land on whatever is painted on top.
+   */
+  private async clickLogoutControl(page: Page, control: Locator): Promise<void> {
+    if (await control.isVisible().catch(() => false)) {
+      await control.click();
+      return;
+    }
+
+    await this.openNavigationDrawer(page);
+    if (await control.isVisible().catch(() => false)) {
+      await control.click();
+      return;
+    }
+
+    this.logger.warn('"Salir" is present but not visible — dispatching a direct DOM click');
+    await control.evaluate((el) => (el as HTMLElement).click());
+  }
+
+  /**
+   * Best-effort: click whichever `menu` toggle is visible. Observed in
+   * production to leave the shell unchanged, so nothing depends on this
+   * working — it is the polite attempt before the direct dispatch.
+   */
+  private async openNavigationDrawer(page: Page): Promise<void> {
     const toggles = page.getByRole('button', { name: BDV_BUTTON_NAMES.menu });
     const toggleCount = await toggles.count();
     for (let i = 0; i < toggleCount; i++) {
       const toggle = toggles.nth(i);
       if (!(await toggle.isVisible().catch(() => false))) continue;
-
       await toggle.click().catch(() => undefined);
-      try {
-        await logoutButton.waitFor({ state: 'visible', timeout: DRAWER_OPEN_TIMEOUT_MS });
-        this.logger.log('Opened navigation drawer to reach "Salir"');
-        return logoutButton;
-      } catch {
-        // Capture what the drawer actually rendered while it is still open.
-        // The existing failure dump ran against the *closed* page, which is
-        // why it only ever showed the shell and never named "Salir".
-        await this.dumpPageState(page, `logout-drawer-${i}`);
-        // Wrong toggle, or it opened something else — put it back so the
-        // next candidate starts from the same state this one did.
-        await toggle.click().catch(() => undefined);
-      }
+      await page.waitForTimeout(DRAWER_SETTLE_MS);
+      return;
     }
-
-    throw new Error(
-      `"Salir" never became visible, with or without the navigation drawer open (${toggleCount} menu toggle(s) tried)`,
-    );
   }
 
   /**
