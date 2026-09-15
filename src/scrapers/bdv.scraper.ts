@@ -225,6 +225,69 @@ export class BdvScraper implements IBankScraper {
     return text.replace(/\d[\d.,]{3,}/g, '***');
   }
 
+  /**
+   * Ground truth for where the logout control actually lives.
+   *
+   * The first attempt assumed "Salir" was inside the navigation drawer.
+   * Production disproved that: opening the menu left the button and link
+   * lists byte-identical. Rather than guess a second time, this reports
+   * every element that looks like a logout affordance — *including hidden
+   * ones*, which is the whole point, since anything in a closed drawer is
+   * absent from both `innerText` and the default accessible tree and so is
+   * indistinguishable from not existing.
+   */
+  private async dumpLogoutCandidates(page: Page): Promise<void> {
+    try {
+      // The visible-only lists already proved unhelpful; hidden ones are
+      // where a collapsed menu's contents would actually show up.
+      const hiddenButtons = await page
+        .getByRole('button', { includeHidden: true })
+        .allInnerTexts()
+        .catch(() => [] as string[]);
+      this.logger.warn(
+        `[diag:logout-probe] allButtons=${JSON.stringify(
+          hiddenButtons.map((b) => b.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 25),
+        )}`,
+      );
+
+      const candidates = await page.evaluate(() => {
+        const pattern = /salir|logout|cerrar\s*sesi|sign\s*out|desconect/i;
+        const attr = (el: Element, name: string) => el.getAttribute(name) ?? '';
+        return Array.from(document.querySelectorAll('*'))
+          .filter((el) => {
+            // Leaf-ish only: every ancestor matches on textContent too, and
+            // <body> is not a useful selector.
+            if (el.children.length > 2) return false;
+            const haystack = [
+              el.textContent ?? '',
+              attr(el, 'aria-label'),
+              attr(el, 'id'),
+              attr(el, 'class'),
+              attr(el, 'routerlink'),
+              attr(el, 'ng-reflect-router-link'),
+            ].join(' ');
+            return pattern.test(haystack);
+          })
+          .slice(0, 12)
+          .map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            id: attr(el, 'id') || undefined,
+            cls: (attr(el, 'class') || '').slice(0, 80) || undefined,
+            label: attr(el, 'aria-label') || undefined,
+            link: attr(el, 'routerlink') || attr(el, 'ng-reflect-router-link') || undefined,
+            text: (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
+            hidden: !(el as HTMLElement).offsetParent && getComputedStyle(el).position !== 'fixed',
+          }));
+      });
+
+      this.logger.warn(`[diag:logout-probe] candidates=${JSON.stringify(candidates)}`);
+    } catch (error) {
+      this.logger.warn(
+        `[diag:logout-probe] unavailable: ${(error as Error).message.split('\n')[0]}`,
+      );
+    }
+  }
+
   private async controlLabels(page: Page, role: 'button' | 'link'): Promise<string[]> {
     const texts = await page
       .getByRole(role)
@@ -461,6 +524,7 @@ export class BdvScraper implements IBankScraper {
       // undiagnosed. The dump names the controls actually on screen.
       this.logger.error(`Failed to logout — BDV session may stay open: ${message}`);
       await this.dumpPageState(page, 'logout');
+      await this.dumpLogoutCandidates(page);
     }
   }
 
