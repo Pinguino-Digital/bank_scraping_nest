@@ -7,6 +7,8 @@ import {
   ACTIVE_SESSION_RETRY_WAIT_MS,
   BDV_ACTIVE_SESSION_TEXT,
   BDV_BUTTON_NAMES,
+  BDV_LOGOFF_URL_PATTERN,
+  BDV_LOGOUT_CONFIRMATION_TEXT,
   BDV_LOGOUT_CONTROLS,
   BDV_LOGOUT_TEXT,
   BDV_SELECTORS,
@@ -26,6 +28,8 @@ const DRAWER_SETTLE_MS = 500;
 const LOGOUT_DIALOG_TIMEOUT_MS = 1_500;
 /** How long to wait for the login form to come back, which is what proves the logout landed. */
 const LOGOUT_VERIFY_TIMEOUT_MS = 15_000;
+/** Gap between checks while confirming the logout landed. */
+const LOGOUT_POLL_INTERVAL_MS = 400;
 /** Shared wording so the API message and the logs name the same condition. */
 const ACTIVE_SESSION_MESSAGE = 'BDV refused login: a previous session is still open';
 
@@ -509,13 +513,8 @@ export class BdvScraper implements IBankScraper {
       await this.clickLogoutControl(page, control);
       await this.confirmLogoutIfPrompted(page);
 
-      // A click is not a logout. The only thing that proves the session
-      // ended is being handed the login form back, so wait for that rather
-      // than assuming the click did what its label says.
-      await page
-        .locator(BDV_SELECTORS.usernameField)
-        .first()
-        .waitFor({ state: 'visible', timeout: LOGOUT_VERIFY_TIMEOUT_MS });
+      // A click is not a logout — confirm the session actually ended.
+      await this.verifyLoggedOut(page);
 
       this.logger.log('Logout successful');
     } catch (error) {
@@ -528,6 +527,29 @@ export class BdvScraper implements IBankScraper {
       await this.dumpPageState(page, 'logout');
       await this.dumpLogoutCandidates(page);
     }
+  }
+
+  /**
+   * Confirms the session really ended, accepting any of the shapes a
+   * finished logout takes: the /logoff route, its "Tu sesión finalizó
+   * exitosamente" confirmation, or the login form. Checking only for the
+   * login form reported a false failure on a logout that had worked.
+   */
+  private async verifyLoggedOut(page: Page): Promise<void> {
+    const confirmation = page.getByText(BDV_LOGOUT_CONFIRMATION_TEXT).first();
+    const usernameField = page.locator(BDV_SELECTORS.usernameField).first();
+    const deadline = Date.now() + LOGOUT_VERIFY_TIMEOUT_MS;
+
+    while (Date.now() < deadline) {
+      if (BDV_LOGOFF_URL_PATTERN.test(page.url())) return;
+      if (await confirmation.isVisible().catch(() => false)) return;
+      if (await usernameField.isVisible().catch(() => false)) return;
+      await page.waitForTimeout(LOGOUT_POLL_INTERVAL_MS);
+    }
+
+    throw new Error(
+      `no sign the session ended within ${LOGOUT_VERIFY_TIMEOUT_MS}ms (url=${page.url()})`,
+    );
   }
 
   /**

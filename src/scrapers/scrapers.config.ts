@@ -62,6 +62,18 @@ export const BDV_LOGOUT_CONTROLS = [
 export const BDV_LOGOUT_TEXT = /^\s*Salir\s*$/i;
 
 /**
+ * What a completed logout actually looks like. BDV does *not* return to the
+ * login form — it lands on /logoff with "Tu sesión finalizó exitosamente"
+ * and an "Aceptar" button. Waiting for the username field therefore timed
+ * out on a logout that had genuinely worked, reporting a false failure.
+ *
+ * The username field stays in the check as a third accepted outcome, in
+ * case the bank ever redirects straight back to the form.
+ */
+export const BDV_LOGOFF_URL_PATTERN = /\/logoff/i;
+export const BDV_LOGOUT_CONFIRMATION_TEXT = /sesi[oó]n\s+finaliz/i;
+
+/**
  * Shown on the login form when BDV still holds a session for this client
  * server-side ("Cliente tiene una sesion activa" — unaccented, as the bank
  * spells it). Matched case-insensitively on a normalised substring so a
