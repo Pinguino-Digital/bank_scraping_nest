@@ -22,8 +22,10 @@ import { TransactionRecord } from './transaction.types';
 // The receiving bank's internal reference for a transfer often differs from
 // the one shown on the payer's own receipt — in practice only the trailing
 // digits line up (e.g. an interbank Pago Móvil ref vs. BDV's own reference
-// for the same movement). Match on the tail only, optionally narrowed by an
-// exact `monto` check (see ValidateTransactionDto) to avoid false positives.
+// for the same movement). Match on the tail only, always scoped to the
+// requested account (several projects share this table and a 6-digit tail
+// collides across them), optionally narrowed further by an exact `monto`
+// check (see ValidateTransactionDto).
 const REFERENCE_SUFFIX_LENGTH = 6;
 
 function toReferenceSuffix(reference: string): string {
@@ -109,6 +111,7 @@ export class TransactionsService {
     const lookupUsed = dto.get_used ? true : undefined;
 
     const existing = await this.transactionsRepository.findOneForValidate({
+      accountName: dto.account_name,
       referenciaSuffix,
       dateRange,
       used: lookupUsed,
@@ -161,6 +164,7 @@ export class TransactionsService {
     let afterScrape: TransactionRecord | null = null;
     for (let attempt = 1; attempt <= POST_SCRAPE_LOOKUP_RETRIES; attempt++) {
       afterScrape = await this.transactionsRepository.findOneForValidate({
+        accountName: dto.account_name,
         referenciaSuffix,
         dateRange,
         used: lookupUsed,

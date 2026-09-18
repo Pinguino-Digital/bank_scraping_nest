@@ -80,6 +80,7 @@ export class TransactionsSupabaseRepository extends TransactionsRepository {
       .getClient()
       .from(TABLE)
       .select('*')
+      .eq('account_name', query.accountName)
       .like('referencia', `%${query.referenciaSuffix}`)
       .gte('fecha', query.dateRange.start.toISOString())
       .lte('fecha', query.dateRange.end.toISOString());

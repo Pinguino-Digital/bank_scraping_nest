@@ -33,6 +33,15 @@ export interface ListTransactionsFilter {
 }
 
 export interface ValidateTransactionQuery {
+  /**
+   * Restricts the match to one account's movements. Mandatory, not optional:
+   * several projects' accounts share this table, and a 6-digit tail does
+   * collide across them (two players hit it on 2026-09-17 alone). Without
+   * this filter a lookup can return another account's transaction — already
+   * used by that project — and the caller reads it as "this payment was
+   * already claimed" for a payment it had never even seen.
+   */
+  accountName: string;
   /** Matches referencia ending with this value (parity with the original's `LIKE '%ref'`). */
   referenciaSuffix: string;
   dateRange: { start: Date; end: Date };

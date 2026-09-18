@@ -70,6 +70,23 @@ describe('TransactionsService.validate', () => {
     expect(error).not.toBeInstanceOf(ServiceUnavailableException);
   });
 
+  it("scopes the lookup to the caller's account", async () => {
+    // Accounts from several projects share the transactions table, so a bare
+    // reference-tail match could hand back another account's movement —
+    // already used over there — and turn a payment we never saw into a 409.
+    const { service, repository } = build(() => Promise.resolve([]), {
+      id: 1,
+      used: false,
+      referencia: 'x',
+    });
+
+    await service.validate(dto);
+
+    expect(repository.findOneForValidate).toHaveBeenCalledWith(
+      expect.objectContaining({ accountName: 'adrian-bdv' }),
+    );
+  });
+
   it('does not scrape at all when the transaction is already on record', async () => {
     const scrape = jest.fn();
     const { service } = build(scrape, { id: 1, used: true, referencia: 'x' });
