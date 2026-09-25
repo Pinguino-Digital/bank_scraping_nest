@@ -1,11 +1,14 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { AccountsRepository } from './accounts.repository';
 import { CryptoService } from '../common/crypto/crypto.service';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { AccountRecord, DecryptedAccount } from './account.types';
+import { ScrapeFailureReason, requiresManualReview } from '../scrapers/scraper.errors';
 
 @Injectable()
 export class AccountsService {
+  private readonly logger = new Logger(AccountsService.name);
+
   constructor(
     private readonly accountsRepository: AccountsRepository,
     private readonly crypto: CryptoService,
@@ -62,5 +65,24 @@ export class AccountsService {
       password: this.crypto.decrypt(account.passwordEnc),
       ci: account.ci,
     }));
+  }
+
+  /**
+   * Persists how the latest scrape of an account went, so platforms can see
+   * (via `GET /account`) which accounts need their payments checked by hand.
+   * A success clears the flag. Best-effort: failing to record the status
+   * must never change the answer to the request that triggered the scrape.
+   */
+  async recordScrapeOutcome(accountName: string, outcome: 'ok' | ScrapeFailureReason): Promise<void> {
+    try {
+      await this.accountsRepository.updateScrapeStatus(accountName, {
+        status: outcome,
+        needsManualReview: outcome !== 'ok' && requiresManualReview(outcome),
+      });
+    } catch (error) {
+      this.logger.error(
+        `Could not record scrape outcome '${outcome}' for '${accountName}': ${(error as Error).message}`,
+      );
+    }
   }
 }

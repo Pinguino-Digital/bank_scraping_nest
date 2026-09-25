@@ -7,6 +7,7 @@ import { ScraperFactory } from '../scrapers/scraper.factory';
 import { AccountLockService } from '../scrapers/account-lock.service';
 import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from '../transactions/transaction-mapper.util';
+import { ScraperUnavailableError } from '../scrapers/scraper.errors';
 
 const INTERVAL_NAME = 'bank-account-scraper';
 
@@ -78,12 +79,16 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
               const parsed = mapRawTransactions(raw, account.bank, account.accountName);
               const saved = await this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
               this.logger.log(`[${account.accountName}] saved ${saved} new transaction(s)`);
+              await this.accountsService.recordScrapeOutcome(account.accountName, 'ok');
             })
-            .catch((error) =>
+            .catch(async (error) => {
               this.logger.error(
                 `[${account.accountName}] scheduled scrape failed: ${(error as Error).message}`,
-              ),
-            ),
+              );
+              if (error instanceof ScraperUnavailableError) {
+                await this.accountsService.recordScrapeOutcome(account.accountName, error.reason);
+              }
+            }),
         ),
       );
     } finally {

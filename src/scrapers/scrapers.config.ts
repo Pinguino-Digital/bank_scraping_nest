@@ -108,7 +108,15 @@ export const RETRY_RUN_COST_MS = 80_000;
 export const ACTIVE_SESSION_RETRY_WAIT_MS = 8_000;
 
 export const BNC_URL = 'https://personas.bncenlinea.com/';
-export const BNC_LAST25_URL = 'https://personas.bncenlinea.com/Accounts/Transactions/Last25';
+/**
+ * "Movimientos → En línea" (today's movements). Used instead of "25 Últimos"
+ * (`/Accounts/Transactions/Last25`), which BNC gates behind a Cloudflare
+ * challenge for automated browsers; this one is not (seen live 2026-09-25).
+ * Same filter form, same `#Tbl_Transactions` table and date format.
+ */
+export const BNC_ONLINE_URL = 'https://personas.bncenlinea.com/Accounts/Transactions/Online';
+/** "Día Anterior" — read best-effort so a payment made just before midnight isn't missed. */
+export const BNC_PREVIOUS_DAY_URL = 'https://personas.bncenlinea.com/Accounts/Transactions/Previous_Day';
 
 export const BNC_SELECTORS = {
   cardNumberField: '#CardNumber',
@@ -122,6 +130,19 @@ export const BNC_SELECTORS = {
   logoutButton: '#btn-logout',
   confirmLogoutYes: '#Mdl-Confirm-Yes',
 } as const;
+
+/** Text BNC shows when it refuses a login because another session is open. */
+export const BNC_ACTIVE_SESSION_TEXT = /sesi[oó]n previa activa/i;
+
+/**
+ * Cloudflare's interstitial BNC shows in front of some pages (seen live on
+ * Last25, 2026-09-25). Detected so it becomes `bot_challenge`, never solved.
+ */
+export const BOT_CHALLENGE_TEXT = /verificaci[oó]n de seguridad en curso|verifique que es un ser humano|verify you are human/i;
+
+/** BNC's own "session ended" page — the only proof a logout actually worked. */
+export const BNC_LOGGED_OUT_URL = /\/Auth\/LogOut/i;
+export const BNC_LOGGED_OUT_TEXT = /sesi[oó]n finalizada/i;
 
 /** Both banks only ever show ~1 page of "last N" transactions per account in practice. */
 export const DEFAULT_MAX_PAGES = 1;

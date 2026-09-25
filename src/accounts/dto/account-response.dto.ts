@@ -17,6 +17,21 @@ export class AccountResponseDto {
 
   @ApiProperty()
   createdAt!: string;
+
+  @ApiProperty({
+    nullable: true,
+    type: String,
+    description: "Latest scrape outcome: 'ok' or a failure reason (e.g. 'bot_challenge').",
+  })
+  lastScrapeStatus!: string | null;
+
+  @ApiProperty({ nullable: true, type: String })
+  lastScrapeAt!: string | null;
+
+  @ApiProperty({
+    description: "True while this account's payments must be validated by hand.",
+  })
+  needsManualReview!: boolean;
 }
 
 export class CreateAccountResponseDto {

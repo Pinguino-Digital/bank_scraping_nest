@@ -13,7 +13,7 @@ import { ValidateTransactionDto } from './dto/validate-transaction.dto';
 import { AccountsService } from '../accounts/accounts.service';
 import { ScraperFactory } from '../scrapers/scraper.factory';
 import { AccountLockService } from '../scrapers/account-lock.service';
-import { ScraperUnavailableError } from '../scrapers/scraper.errors';
+import { ScraperUnavailableError, requiresManualReview } from '../scrapers/scraper.errors';
 import { parseQueryDateToDayRange } from '../scrapers/date.util';
 import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from './transaction-mapper.util';
@@ -135,7 +135,9 @@ export class TransactionsService {
           const scraper = this.scraperFactory.create(account);
           const raw = await scraper.scrapeAndReturn();
           const parsed = mapRawTransactions(raw, account.bank, account.accountName);
-          return this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
+          const saved = await this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
+          await this.accountsService.recordScrapeOutcome(dto.account_name, 'ok');
+          return saved;
         },
       );
     } catch (error) {
@@ -148,13 +150,20 @@ export class TransactionsService {
         this.logger.error(
           `Scrape of '${dto.account_name}' failed (${error.reason}) — reporting 503: ${error.message}`,
         );
+        await this.accountsService.recordScrapeOutcome(dto.account_name, error.reason);
+        // `manual_review` tells the platform a retry won't help: route this
+        // payment to a person instead of looping on the endpoint.
+        const manualReview = requiresManualReview(error.reason);
         throw new ServiceUnavailableException({
           statusCode: HttpStatus.SERVICE_UNAVAILABLE,
           success: false,
           reason: error.reason,
-          message:
-            `Could not reach ${error.bank} to check this transaction — ` +
-            'its status is unknown, not confirmed absent. Retry shortly.',
+          manual_review: manualReview,
+          message: manualReview
+            ? `${error.bank} blocked the automated check (${error.reason}) — ` +
+              'this transaction must be validated manually.'
+            : `Could not reach ${error.bank} to check this transaction — ` +
+              'its status is unknown, not confirmed absent. Retry shortly.',
         });
       }
       throw error;

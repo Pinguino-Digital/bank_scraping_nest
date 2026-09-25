@@ -3,12 +3,25 @@ import { Browser, Page } from 'playwright-core';
 import { BrowserService } from './browser.service';
 import { IBankScraper, RawTransaction } from './scraper.interface';
 import { ScraperUnavailableError } from './scraper.errors';
-import { BNC_LAST25_URL, BNC_SELECTORS, BNC_URL, DEFAULT_MAX_PAGES } from './scrapers.config';
+import {
+  BNC_ACTIVE_SESSION_TEXT,
+  BNC_LOGGED_OUT_TEXT,
+  BNC_LOGGED_OUT_URL,
+  BNC_ONLINE_URL,
+  BNC_PREVIOUS_DAY_URL,
+  BNC_SELECTORS,
+  BNC_URL,
+  BOT_CHALLENGE_TEXT,
+  DEFAULT_MAX_PAGES,
+} from './scrapers.config';
+
+type LoginOutcome = 'ok' | 'active_session' | 'failed';
 
 /**
  * Port of `scrapping_bank/scraper_bnc.py` (`BNCScraper`) — BNC's two-step
- * login (card number + user ID, then password) followed by a direct
- * navigation to the "last 25 transactions" page.
+ * login (card number + cédula, then password), then today's movements
+ * ("En línea") plus, best-effort, the previous day's. The original read
+ * "25 Últimos", which BNC now gates behind a Cloudflare challenge.
  *
  * The handful of fixed `waitForTimeout` calls mirror the original's
  * `time.sleep()` calls — BNC's session/page transitions don't expose a
@@ -33,19 +46,30 @@ export class BncScraper implements IBankScraper {
       const context = await this.browserService.createStealthContext(browser);
       const page = await context.newPage();
 
-      const loggedIn = await this.login(page);
-      if (!loggedIn) {
+      const outcome = await this.login(page);
+      if (outcome !== 'ok') {
         // Throw rather than return `[]`: callers must be able to tell "the
         // bank was unreachable" from "the transaction isn't there".
-        this.logger.error('BNC login failed');
-        throw new ScraperUnavailableError('BNC', 'login_failed', 'BNC login failed');
+        const reason = outcome === 'active_session' ? 'active_session' : 'login_failed';
+        this.logger.error(`BNC login failed (${reason})`);
+        throw new ScraperUnavailableError('BNC', reason, `BNC login failed: ${reason}`);
       }
 
-      await page.waitForTimeout(3_000);
       // Logged in from here on, so the logout must run on every exit path —
-      // including a scrape that throws — or the session outlives the run.
+      // including a scrape that throws — or the session outlives the run,
+      // and BNC refuses the next login with "Existe una sesión previa activa".
       try {
-        return await this.scrapeTransactions(page);
+        if (!(await this.openTransactionsPage(page, BNC_ONLINE_URL))) {
+          this.logger.error('BNC put a Cloudflare bot challenge in front of today\'s movements — manual review needed');
+          throw new ScraperUnavailableError(
+            'BNC',
+            'bot_challenge',
+            'BNC showed a Cloudflare "verify you are human" challenge on the transactions page',
+          );
+        }
+        const transactions = await this.scrapeTransactions(page);
+        transactions.push(...(await this.scrapePreviousDay(page)));
+        return transactions;
       } finally {
         await this.logout(page);
       }
@@ -57,13 +81,13 @@ export class BncScraper implements IBankScraper {
     }
   }
 
-  private async login(page: Page): Promise<boolean> {
+  private async login(page: Page): Promise<LoginOutcome> {
     try {
       this.logger.log('Starting BNC login process - Step 1: Card and User ID');
-      await page.goto(BNC_URL, { waitUntil: 'domcontentloaded' });
+      await page.goto(BNC_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
 
       const cardField = page.locator(BNC_SELECTORS.cardNumberField).first();
-      await cardField.waitFor({ state: 'visible', timeout: 10_000 });
+      await cardField.waitFor({ state: 'visible', timeout: 20_000 });
       await cardField.fill(this.cardNumber);
 
       const userIdField = page.locator(BNC_SELECTORS.userIdField).first();
@@ -73,42 +97,81 @@ export class BncScraper implements IBankScraper {
       await page.locator(BNC_SELECTORS.continueButton).first().click();
 
       const passwordField = page.locator(BNC_SELECTORS.passwordField).first();
-      await passwordField.waitFor({ state: 'visible', timeout: 10_000 });
+      await passwordField.waitFor({ state: 'visible', timeout: 20_000 });
       this.logger.log('BNC login step 1 completed, proceeding to password');
       await passwordField.fill(this.password);
 
       await page.locator(BNC_SELECTORS.loginButton).first().click();
 
-      // Wait for a post-login signal: URL/content indicating success or error.
-      await page.waitForFunction(
-        () =>
-          location.href.toLowerCase().includes('dashboard') ||
-          document.body.innerText.toLowerCase().includes('error') ||
-          document.body.innerText.toLowerCase().includes('saldo') ||
-          document.body.innerText.toLowerCase().includes('cuenta'),
-        undefined,
-        { timeout: 15_000 },
-      );
-      this.logger.log('BNC login completed successfully');
-
-      // Session needs a moment to stabilize before the next navigation (as in the original).
-      await page.waitForTimeout(3_000);
-
-      await page.goto(BNC_LAST25_URL, { waitUntil: 'domcontentloaded' });
-      this.logger.log('Navigated directly to Last25 transactions page');
-
-      await page.waitForFunction(
-        () => location.href.includes('Last25') || document.body.innerText.toLowerCase().includes('transactions'),
-        undefined,
-        { timeout: 10_000 },
-      );
-      this.logger.log('Last25 transactions page loaded');
-
-      return true;
+      // Success is the "Salir" control of the logged-in shell — nothing
+      // looser: generic words like "cuenta" or "error" also appear on the
+      // login page itself, which used to make a rejected login look fine.
+      // A refusal lands back on the login form with a modal, so poll for
+      // either rather than wait out the full timeout.
+      const logoutControl = page.locator(BNC_SELECTORS.logoutButton).first();
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        if (await logoutControl.isVisible().catch(() => false)) {
+          this.logger.log('BNC login completed successfully');
+          return 'ok';
+        }
+        const text = await page.locator('body').innerText().catch(() => '');
+        if (BNC_ACTIVE_SESSION_TEXT.test(text)) {
+          this.logger.error('BNC refused the login: a previous session is still open');
+          return 'active_session';
+        }
+        await page.waitForTimeout(500);
+      }
+      await this.dumpPageState(page, 'login');
+      return 'failed';
     } catch (error) {
-      this.logger.error(`BNC login failed: ${(error as Error).message}`);
+      this.logger.error(`BNC login failed: ${(error as Error).message.split('\n')[0]}`);
+      await this.dumpPageState(page, 'login');
+      return 'failed';
+    }
+  }
+
+  /**
+   * Opens one of the "Movimientos" pages. The app's own menu items do no
+   * more than `location.href = <url>`, so going there directly is the same
+   * request. Returns `false` when BNC answered with its Cloudflare challenge
+   * instead — that is reported, never solved.
+   */
+  private async openTransactionsPage(page: Page, url: string): Promise<boolean> {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    // The challenge page renders after the navigation commits; give it a
+    // beat to show before deciding the real page is there.
+    await page.waitForTimeout(2_000);
+    if (await this.isBotChallenge(page)) {
       return false;
     }
+    this.logger.log(`Transactions page loaded: ${new URL(url).pathname}`);
+    return true;
+  }
+
+  /**
+   * Yesterday's movements, best-effort: today's page already answered the
+   * question for almost every payment, so a failure here only logs.
+   */
+  private async scrapePreviousDay(page: Page): Promise<RawTransaction[]> {
+    try {
+      if (!(await this.openTransactionsPage(page, BNC_PREVIOUS_DAY_URL))) {
+        this.logger.warn('BNC challenged "Día Anterior" — continuing with today\'s movements only');
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => undefined);
+        return [];
+      }
+      return await this.scrapeTransactions(page);
+    } catch (error) {
+      this.logger.warn(
+        `BNC "Día Anterior" unavailable — continuing with today's movements only: ${(error as Error).message.split('\n')[0]}`,
+      );
+      return [];
+    }
+  }
+
+  private async isBotChallenge(page: Page): Promise<boolean> {
+    const text = await page.locator('body').innerText().catch(() => '');
+    return BOT_CHALLENGE_TEXT.test(text);
   }
 
   private async scrapeTransactions(page: Page): Promise<RawTransaction[]> {
@@ -183,6 +246,12 @@ export class BncScraper implements IBankScraper {
     try {
       this.logger.log('Attempting to logout from BNC');
 
+      // The challenge page has no "Salir"; the Welcome page behind it still
+      // holds a live session, so step back to it rather than leave it open.
+      if (await this.isBotChallenge(page)) {
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => undefined);
+      }
+
       const logoutButton = page.locator(BNC_SELECTORS.logoutButton).first();
       await logoutButton.waitFor({ state: 'visible', timeout: 10_000 });
       await logoutButton.click();
@@ -193,12 +262,13 @@ export class BncScraper implements IBankScraper {
       await confirmButton.click();
       this.logger.log('Confirmed logout');
 
-      await page.waitForFunction(
-        () => location.href.toLowerCase().includes('login') || location.href.toLowerCase().includes('bncenlinea'),
-        undefined,
-        { timeout: 10_000 },
-      );
-      await page.waitForTimeout(5_000);
+      // Only BNC's own "Sesión Finalizada" page proves the session ended —
+      // the old check accepted any bncenlinea URL, i.e. every page.
+      await page.waitForURL(BNC_LOGGED_OUT_URL, { timeout: 15_000 }).catch(() => undefined);
+      const text = await page.locator('body').innerText().catch(() => '');
+      if (!BNC_LOGGED_OUT_URL.test(page.url()) && !BNC_LOGGED_OUT_TEXT.test(text)) {
+        throw new Error(`no logout confirmation (url=${page.url()})`);
+      }
       this.logger.log('Logout successful');
     } catch (error) {
       // Non-fatal (the transactions were already scraped) but never silent:
@@ -207,6 +277,25 @@ export class BncScraper implements IBankScraper {
       this.logger.error(
         `Failed to logout — BNC session may stay open: ${(error as Error).message.split('\n')[0]}`,
       );
+      await this.dumpPageState(page, 'logout');
+    }
+  }
+
+  /** Account numbers and balances stay out of the logs — see BdvScraper.redact. */
+  private redact(text: string): string {
+    return text.replace(/\d[\d.,]{3,}/g, '***');
+  }
+
+  private async dumpPageState(page: Page, step: string): Promise<void> {
+    try {
+      const title = await page.title().catch(() => '<unavailable>');
+      const text = this.redact(
+        ((await page.locator('body').innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+      );
+      this.logger.warn(`[diag:${step}] url=${page.url()} title=${JSON.stringify(title)}`);
+      this.logger.warn(`[diag:${step}] body=${JSON.stringify(text)}`);
+    } catch (error) {
+      this.logger.warn(`[diag:${step}] unavailable: ${(error as Error).message.split('\n')[0]}`);
     }
   }
 }

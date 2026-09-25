@@ -1,7 +1,7 @@
 import { Injectable, InternalServerErrorException } from '@nestjs/common';
 import { SupabaseService } from '../database/supabase.service';
 import { AccountsRepository } from './accounts.repository';
-import { AccountRecord, BankId, CreateAccountData } from './account.types';
+import { AccountRecord, BankId, CreateAccountData, ScrapeStatusUpdate } from './account.types';
 
 const TABLE = 'accounts';
 
@@ -13,6 +13,9 @@ interface AccountRow {
   password_enc: string;
   ci: string | null;
   created_at: string;
+  last_scrape_status: string | null;
+  last_scrape_at: string | null;
+  needs_manual_review: boolean;
 }
 
 function toRecord(row: AccountRow): AccountRecord {
@@ -24,6 +27,9 @@ function toRecord(row: AccountRow): AccountRecord {
     passwordEnc: row.password_enc,
     ci: row.ci,
     createdAt: row.created_at,
+    lastScrapeStatus: row.last_scrape_status,
+    lastScrapeAt: row.last_scrape_at,
+    needsManualReview: row.needs_manual_review,
   };
 }
 
@@ -84,5 +90,23 @@ export class AccountsSupabaseRepository extends AccountsRepository {
       );
     }
     return toRecord(row as AccountRow);
+  }
+
+  async updateScrapeStatus(accountName: string, update: ScrapeStatusUpdate): Promise<void> {
+    const { error } = await this.supabase
+      .getClient()
+      .from(TABLE)
+      .update({
+        last_scrape_status: update.status,
+        last_scrape_at: new Date().toISOString(),
+        needs_manual_review: update.needsManualReview,
+      })
+      .eq('account_name', accountName);
+
+    if (error) {
+      throw new InternalServerErrorException(
+        `Error updating scrape status of '${accountName}': ${error.message}`,
+      );
+    }
   }
 }

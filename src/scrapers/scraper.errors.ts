@@ -29,4 +29,21 @@ export type ScrapeFailureReason =
   /** BDV refused the login because a previous session is still open. */
   | 'active_session'
   /** Logged in, but the transaction table could not be read. */
-  | 'scrape_failed';
+  | 'scrape_failed'
+  /**
+   * The bank put an anti-bot challenge (e.g. Cloudflare's "Verifique que es
+   * un ser humano") in front of the page. Deliberately not solved: it needs
+   * a person, so retrying automatically will not clear it.
+   */
+  | 'bot_challenge';
+
+/**
+ * Failures a retry will not fix — someone has to check the payment by hand
+ * (and, for the account, look at why). Callers get `manual_review: true` on
+ * the 503, and the account's persisted scrape status says the same.
+ */
+const MANUAL_REVIEW_REASONS: ReadonlySet<ScrapeFailureReason> = new Set(['bot_challenge']);
+
+export function requiresManualReview(reason: ScrapeFailureReason): boolean {
+  return MANUAL_REVIEW_REASONS.has(reason);
+}

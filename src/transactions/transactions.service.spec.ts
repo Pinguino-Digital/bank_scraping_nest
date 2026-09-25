@@ -18,13 +18,17 @@ describe('TransactionsService.validate', () => {
       findOneForValidate: jest.fn().mockResolvedValue(found),
       bulkInsertIgnoringDuplicates: jest.fn().mockResolvedValue(0),
     };
+    const accounts = {
+      getDecryptedByName: jest.fn().mockResolvedValue({ bank: 'BDV', accountName: 'adrian-bdv' }),
+      recordScrapeOutcome: jest.fn().mockResolvedValue(undefined),
+    };
     const service = new TransactionsService(
       repository as never,
-      { getDecryptedByName: jest.fn().mockResolvedValue({ bank: 'BDV', accountName: 'adrian-bdv' }) } as never,
+      accounts as never,
       { create: jest.fn().mockReturnValue({ scrapeAndReturn: scrape }) } as never,
       new AccountLockService(),
     );
-    return { service, repository };
+    return { service, repository, accounts };
   }
 
   it('reports a failed scrape as 503, not as a missing transaction', async () => {
@@ -50,6 +54,36 @@ describe('TransactionsService.validate', () => {
     const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
 
     expect(error.getResponse()).toMatchObject({ reason: 'active_session' });
+  });
+
+  it('flags a bot challenge as needing manual review, and persists it on the account', async () => {
+    const { service, accounts } = build(() =>
+      Promise.reject(new ScraperUnavailableError('BNC', 'bot_challenge', 'cloudflare')),
+    );
+
+    const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
+
+    expect(error).toBeInstanceOf(ServiceUnavailableException);
+    expect(error.getResponse()).toMatchObject({ reason: 'bot_challenge', manual_review: true });
+    expect(accounts.recordScrapeOutcome).toHaveBeenCalledWith('adrian-bdv', 'bot_challenge');
+  });
+
+  it('keeps transient failures retryable — no manual review for a login failure', async () => {
+    const { service } = build(() =>
+      Promise.reject(new ScraperUnavailableError('BDV', 'login_failed', 'BDV login failed')),
+    );
+
+    const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
+
+    expect(error.getResponse()).toMatchObject({ manual_review: false });
+  });
+
+  it('records a successful scrape so a previous manual-review flag is cleared', async () => {
+    const { service, accounts } = build(() => Promise.resolve([]));
+
+    await service.validate(dto).catch(() => undefined);
+
+    expect(accounts.recordScrapeOutcome).toHaveBeenCalledWith('adrian-bdv', 'ok');
   });
 
   it('still reports 404 when the scrape succeeded and the transaction is genuinely absent', async () => {

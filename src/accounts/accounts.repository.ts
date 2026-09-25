@@ -1,4 +1,4 @@
-import { AccountRecord, CreateAccountData } from './account.types';
+import { AccountRecord, CreateAccountData, ScrapeStatusUpdate } from './account.types';
 
 /**
  * Abstract repository contract for account persistence. See
@@ -9,4 +9,5 @@ export abstract class AccountsRepository {
   abstract findAll(): Promise<AccountRecord[]>;
   abstract findByAccountName(accountName: string): Promise<AccountRecord | null>;
   abstract create(data: CreateAccountData): Promise<AccountRecord>;
+  abstract updateScrapeStatus(accountName: string, update: ScrapeStatusUpdate): Promise<void>;
 }
