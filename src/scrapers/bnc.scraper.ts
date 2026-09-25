@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { Browser, Page } from 'playwright-core';
+import { Browser, Locator, Page } from 'playwright-core';
 import { BrowserService } from './browser.service';
 import { IBankScraper, RawTransaction } from './scraper.interface';
 import { ScraperUnavailableError } from './scraper.errors';
@@ -181,7 +181,7 @@ export class BncScraper implements IBankScraper {
 
       const aceptarButton = page.locator(BNC_SELECTORS.aceptarButton).first();
       await aceptarButton.waitFor({ state: 'visible', timeout: 10_000 });
-      await aceptarButton.click();
+      await this.clickOrDomClick(aceptarButton, 'Aceptar');
       this.logger.log("Clicked 'Aceptar' button");
 
       await page.locator(BNC_SELECTORS.transactionsTable).first().waitFor({
@@ -238,6 +238,7 @@ export class BncScraper implements IBankScraper {
       // itself could not be read — "couldn't look", not "nothing there".
       const message = (error as Error).message.split('\n')[0];
       this.logger.error(`Transaction scraping failed: ${message}`);
+      await this.dumpPageState(page, 'scrape');
       throw new ScraperUnavailableError('BNC', 'scrape_failed', `BNC scrape failed: ${message}`);
     }
   }
@@ -254,12 +255,12 @@ export class BncScraper implements IBankScraper {
 
       const logoutButton = page.locator(BNC_SELECTORS.logoutButton).first();
       await logoutButton.waitFor({ state: 'visible', timeout: 10_000 });
-      await logoutButton.click();
+      await this.clickOrDomClick(logoutButton, 'Salir');
       this.logger.log('Clicked logout button');
 
       const confirmButton = page.locator(BNC_SELECTORS.confirmLogoutYes).first();
       await confirmButton.waitFor({ state: 'visible', timeout: 10_000 });
-      await confirmButton.click();
+      await this.clickOrDomClick(confirmButton, 'confirm logout');
       this.logger.log('Confirmed logout');
 
       // Only BNC's own "Sesión Finalizada" page proves the session ended —
@@ -278,6 +279,31 @@ export class BncScraper implements IBankScraper {
         `Failed to logout — BNC session may stay open: ${(error as Error).message.split('\n')[0]}`,
       );
       await this.dumpPageState(page, 'logout');
+    }
+  }
+
+  /**
+   * In production (remote browserless) something covered the page: the
+   * "Aceptar" and "Salir" controls were visible yet every click timed out
+   * for 30s — which also left the session open. Locally the same clicks
+   * went through. Try a real click briefly, name whatever intercepts it
+   * (Playwright reports that in the call log), then click through the DOM,
+   * which no overlay can block — the same fallback BdvScraper uses.
+   */
+  private async clickOrDomClick(control: Locator, label: string): Promise<void> {
+    try {
+      await control.click({ timeout: 8_000 });
+    } catch (error) {
+      const blocker = (error as Error).message
+        .split('\n')
+        .find((line) => line.includes('intercepts pointer events'));
+      this.logger.warn(
+        `"${label}" click did not go through (${blocker?.trim() ?? (error as Error).message.split('\n')[0]}) — dispatching a direct DOM click`,
+      );
+      await control.evaluate((el) => {
+        const target = (el.closest('button, a') ?? el) as HTMLElement;
+        target.click();
+      });
     }
   }
 
