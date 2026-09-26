@@ -124,6 +124,9 @@ export const BNC_SELECTORS = {
   continueButton: '#BtnSend',
   passwordField: '#UserPassword',
   loginButton: '#BtnSend',
+  // Account picker of the movements form (a bootstrap-select). BNC only
+  // preselects it when the user has a single account.
+  accountSelect: 'select#Account',
   aceptarButton: 'button[type="submit"] i.fas.fa-search',
   transactionsTable: '#Tbl_Transactions tbody tr',
   transactionRows: '#Tbl_Transactions tbody tr:not(.dtrg-group)',

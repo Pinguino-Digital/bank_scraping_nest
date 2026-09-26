@@ -179,6 +179,8 @@ export class BncScraper implements IBankScraper {
     try {
       this.logger.log('Scraping transactions from table');
 
+      await this.selectBolivaresAccount(page);
+
       const aceptarButton = page.locator(BNC_SELECTORS.aceptarButton).first();
       await aceptarButton.waitFor({ state: 'visible', timeout: 10_000 });
       await this.clickOrDomClick(aceptarButton, 'Aceptar');
@@ -304,6 +306,42 @@ export class BncScraper implements IBankScraper {
         const target = (el.closest('button, a') ?? el) as HTMLElement;
         target.click();
       });
+    }
+  }
+
+  /**
+   * With several accounts (e.g. Bs + two USD ones) BNC leaves the movements
+   * form's account picker on "-- Seleccione --" and refuses "Aceptar" with
+   * "El Número de Cuenta es requerido", so the table never loads. Pick the
+   * first bolívares account — the one Pago Móvil credits. A picker BNC
+   * already filled (single-account users) is left alone.
+   */
+  private async selectBolivaresAccount(page: Page): Promise<void> {
+    const picker = page.locator(BNC_SELECTORS.accountSelect).first();
+    if ((await picker.count()) === 0) return;
+
+    const chosen = await picker.evaluate((el) => {
+      const select = el as HTMLSelectElement;
+      const isPlaceholder = (o: HTMLOptionElement) => !o.value || /^\s*--/.test(o.text);
+      const current = select.options[select.selectedIndex];
+      if (current && !isPlaceholder(current)) return null;
+
+      const bolivares = Array.from(select.options).find(
+        (o) => !isPlaceholder(o) && !/usd|divisa|euro/i.test(o.text),
+      );
+      if (!bolivares) return null;
+
+      select.value = bolivares.value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      // Keep the bootstrap-select widget in sync with the native <select>.
+      const jq = (window as unknown as { jQuery?: (el: Element) => { selectpicker?: (m: string) => void } }).jQuery;
+      jq?.(select).selectpicker?.('refresh');
+      return bolivares.text;
+    });
+
+    if (chosen) {
+      // Only the account type ("Cta.Corriente ******"), never the holder's name.
+      this.logger.log(`Selected account: ${this.redact(chosen.split(' - ')[0].trim())}`);
     }
   }
 
