@@ -7,6 +7,7 @@ import {
   BNC_ACTIVE_SESSION_TEXT,
   BNC_LOGGED_OUT_TEXT,
   BNC_LOGGED_OUT_URL,
+  BNC_MAX_TABLE_PAGES,
   BNC_ONLINE_URL,
   BNC_PREVIOUS_DAY_URL,
   BNC_SELECTORS,
@@ -191,46 +192,20 @@ export class BncScraper implements IBankScraper {
         timeout: 10_000,
       });
       this.logger.log('Transactions table loaded');
-
-      const rows = page.locator(BNC_SELECTORS.transactionRows);
       await page.waitForTimeout(2_000); // let all rows finish rendering
-      const rowCount = await rows.count();
-      this.logger.log(`Found ${rowCount} transaction rows`);
 
-      for (let i = 0; i < rowCount; i++) {
-        try {
-          const row = rows.nth(i);
-          const cells = row.locator('td');
-          const cellCount = await cells.count();
-          if (cellCount >= 5) {
-            const fechaRaw = (await cells.nth(0).innerText()).trim();
-            const descripcion = (await cells.nth(1).innerText()).trim();
-            const referencia = (await cells.nth(2).innerText()).trim();
-            const monto = (await cells.nth(3).innerText()).trim();
-            const saldo = (await cells.nth(4).innerText()).trim();
-
-            if (!fechaRaw || !descripcion) {
-              this.logger.warn(`Row ${i} has empty essential fields, skipping`);
-              continue;
-            }
-
-            if (!monto.startsWith('-')) {
-              transactions.push({
-                cuenta: null,
-                fechaRaw,
-                descripcion,
-                referencia,
-                montoRaw: monto,
-                saldoRaw: saldo,
-                tipo: null,
-              });
-            }
-          } else {
-            this.logger.warn(`Row ${i} has only ${cellCount} cells, skipping`);
-          }
-        } catch (error) {
-          this.logger.warn(`Error parsing transaction row ${i}: ${(error as Error).message}`);
+      const paging = await this.showAllRows(page);
+      if (paging === null) {
+        // No DataTables API to lean on: walk the pager instead.
+        for (let pageIndex = 0; pageIndex < BNC_MAX_TABLE_PAGES; pageIndex++) {
+          transactions.push(...(await this.parseVisibleRows(page)));
+          const next = page.locator(BNC_SELECTORS.nextPageButton).first();
+          if (pageIndex === BNC_MAX_TABLE_PAGES - 1 || (await next.count()) === 0) break;
+          await this.clickOrDomClick(next, 'next page');
+          await page.waitForTimeout(1_000);
         }
+      } else {
+        transactions.push(...(await this.parseVisibleRows(page)));
       }
 
       this.logger.log(`Scraped ${transactions.length} transactions`);
@@ -243,6 +218,100 @@ export class BncScraper implements IBankScraper {
       await this.dumpPageState(page, 'scrape');
       throw new ScraperUnavailableError('BNC', 'scrape_failed', `BNC scrape failed: ${message}`);
     }
+  }
+
+  /**
+   * BNC's movements table is a DataTables grid paged 10 at a time, and only
+   * the visible page is in the DOM: 2,318 of ~2,459 reads came back with
+   * exactly 10 rows. That's only been safe because accounts are scraped
+   * about once a minute — more than 10 movements (debits included) between
+   * two scrapes and the oldest credits were never seen. Ask DataTables to
+   * draw everything on one page instead.
+   *
+   * Returns `null` when the page has no DataTables API to ask, so the caller
+   * falls back to clicking through the pager.
+   */
+  private async showAllRows(page: Page): Promise<{ total: number; pages: number } | null> {
+    const info = await page
+      .evaluate(() => {
+        type DataTable = {
+          page: { info(): { recordsDisplay: number; pages: number }; len(n: number): DataTable };
+          draw(paging?: boolean): DataTable;
+        };
+        type JQuery = ((selector: string) => { DataTable(): DataTable }) & {
+          fn?: { dataTable?: { isDataTable(selector: string): boolean } };
+        };
+        const jq = (window as unknown as { jQuery?: JQuery }).jQuery;
+        // `.DataTable()` on a table that isn't one yet would *create* one, so
+        // only ever ask a table DataTables already owns.
+        if (!jq?.fn?.dataTable?.isDataTable('#Tbl_Transactions')) return null;
+        const table = jq('#Tbl_Transactions').DataTable();
+        const before = table.page.info();
+        if (before.pages > 1) table.page.len(-1).draw(false);
+        return { total: before.recordsDisplay, pages: before.pages };
+      })
+      .catch(() => null);
+
+    if (info === null) {
+      this.logger.warn('BNC table has no DataTables API — paging through it instead');
+      return null;
+    }
+    this.logger.log(`BNC table reports recordsTotal=${info.total} across ${info.pages} page(s)`);
+
+    if (info.pages > 1) {
+      // A server-side table redraws asynchronously; wait for the rows to land.
+      const rows = page.locator(BNC_SELECTORS.transactionRows);
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && (await rows.count()) < info.total) {
+        await page.waitForTimeout(300);
+      }
+    }
+    return info;
+  }
+
+  /** Credits on the table page currently drawn. Per-row failures only log. */
+  private async parseVisibleRows(page: Page): Promise<RawTransaction[]> {
+    const transactions: RawTransaction[] = [];
+    const rows = page.locator(BNC_SELECTORS.transactionRows);
+    const rowCount = await rows.count();
+    this.logger.log(`Found ${rowCount} transaction rows`);
+
+    for (let i = 0; i < rowCount; i++) {
+      try {
+        const row = rows.nth(i);
+        const cells = row.locator('td');
+        const cellCount = await cells.count();
+        if (cellCount >= 5) {
+          const fechaRaw = (await cells.nth(0).innerText()).trim();
+          const descripcion = (await cells.nth(1).innerText()).trim();
+          const referencia = (await cells.nth(2).innerText()).trim();
+          const monto = (await cells.nth(3).innerText()).trim();
+          const saldo = (await cells.nth(4).innerText()).trim();
+
+          if (!fechaRaw || !descripcion) {
+            this.logger.warn(`Row ${i} has empty essential fields, skipping`);
+            continue;
+          }
+
+          if (!monto.startsWith('-')) {
+            transactions.push({
+              cuenta: null,
+              fechaRaw,
+              descripcion,
+              referencia,
+              montoRaw: monto,
+              saldoRaw: saldo,
+              tipo: null,
+            });
+          }
+        } else {
+          this.logger.warn(`Row ${i} has only ${cellCount} cells, skipping`);
+        }
+      } catch (error) {
+        this.logger.warn(`Error parsing transaction row ${i}: ${(error as Error).message}`);
+      }
+    }
+    return transactions;
   }
 
   private async logout(page: Page): Promise<void> {

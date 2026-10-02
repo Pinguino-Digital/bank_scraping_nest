@@ -148,6 +148,13 @@ export const BNC_SELECTORS = {
   aceptarButton: 'button[type="submit"] i.fas.fa-search',
   transactionsTable: '#Tbl_Transactions tbody tr',
   transactionRows: '#Tbl_Transactions tbody tr:not(.dtrg-group)',
+  // DataTables' "next" pager control, only used when its JS API isn't
+  // reachable. Plain DataTables renders an <a class="paginate_button next">;
+  // the Bootstrap integration an <li class="paginate_button next"><a>. Both
+  // get `disabled` on the last page.
+  nextPageButton:
+    '#Tbl_Transactions_wrapper li.paginate_button.next:not(.disabled) a, ' +
+    '#Tbl_Transactions_wrapper a.paginate_button.next:not(.disabled)',
   logoutButton: '#btn-logout',
   confirmLogoutYes: '#Mdl-Confirm-Yes',
 } as const;
@@ -164,6 +171,9 @@ export const BOT_CHALLENGE_TEXT = /verificaci[oó]n de seguridad en curso|verifi
 /** BNC's own "session ended" page — the only proof a logout actually worked. */
 export const BNC_LOGGED_OUT_URL = /\/Auth\/LogOut/i;
 export const BNC_LOGGED_OUT_TEXT = /sesi[oó]n finalizada/i;
+
+/** Cap on pager clicks when walking BNC's movements table page by page. */
+export const BNC_MAX_TABLE_PAGES = 10;
 
 /** Both banks only ever show ~1 page of "last N" transactions per account in practice. */
 export const DEFAULT_MAX_PAGES = 1;
