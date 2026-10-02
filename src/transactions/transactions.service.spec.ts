@@ -1,5 +1,5 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { TransactionsService } from './transactions.service';
+import { TransactionsService, toUnpaddedReference } from './transactions.service';
 import { AccountLockService, ScrapeCooldownException } from '../scrapers/account-lock.service';
 import { ScraperUnavailableError } from '../scrapers/scraper.errors';
 
@@ -177,5 +177,35 @@ describe('TransactionsService.validate', () => {
     // require touching the bank.
     await expect(service.validate(dto)).rejects.toBeInstanceOf(ConflictException);
     expect(scrape).not.toHaveBeenCalled();
+  });
+
+  it('offers the lookup an unpadded alternative for a zero-led reference', async () => {
+    const { service, repository } = build(jest.fn(), { id: 1, used: false, referencia: '91243' });
+
+    await service.validate({ ...(dto as object), reference: '091243' } as never);
+
+    expect(repository.findOneForValidate).toHaveBeenCalledWith(
+      expect.objectContaining({ referenciaSuffix: '091243', referenciaUnpadded: '91243' }),
+    );
+  });
+});
+
+describe('toUnpaddedReference', () => {
+  // BNC shows `91243` for a receipt's `091243`; LIKE '%091243' never matches it.
+  it('drops leading zeros from a zero-led numeric suffix', () => {
+    expect(toUnpaddedReference('091243')).toBe('91243');
+    expect(toUnpaddedReference('004673')).toBe('4673');
+  });
+
+  it('adds nothing when there is no leading zero to drop', () => {
+    expect(toUnpaddedReference('123456')).toBeUndefined();
+  });
+
+  it('never yields an empty match for an all-zero suffix', () => {
+    expect(toUnpaddedReference('000000')).toBeUndefined();
+  });
+
+  it('keeps anything but digits out of the PostgREST filter string', () => {
+    expect(toUnpaddedReference('0,used.eq.true')).toBeUndefined();
   });
 });

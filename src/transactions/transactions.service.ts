@@ -34,6 +34,17 @@ function toReferenceSuffix(reference: string): string {
     : reference;
 }
 
+/**
+ * BNC drops leading zeros from short references (`91243` for a receipt's
+ * `091243`) — see ValidateTransactionQuery.referenciaUnpadded. Digits only,
+ * so nothing but a number ever reaches the PostgREST `or` filter.
+ */
+export function toUnpaddedReference(suffix: string): string | undefined {
+  if (!/^0\d*$/.test(suffix)) return undefined;
+  const unpadded = suffix.replace(/^0+/, '');
+  return unpadded || undefined;
+}
+
 // A row committed by the scrape's upsert has occasionally been missed by the
 // very next select against Supabase (observed ~100ms after the insert log
 // line) — a transient read-after-write blip through Supavisor/PgBouncer
@@ -111,6 +122,7 @@ export class TransactionsService {
     const lookup: ValidateTransactionQuery = {
       accountName: dto.account_name,
       referenciaSuffix,
+      referenciaUnpadded: toUnpaddedReference(referenciaSuffix),
       dateRange,
       used: dto.get_used ? true : undefined,
       monto: dto.monto,

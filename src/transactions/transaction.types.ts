@@ -44,6 +44,14 @@ export interface ValidateTransactionQuery {
   accountName: string;
   /** Matches referencia ending with this value (parity with the original's `LIKE '%ref'`). */
   referenciaSuffix: string;
+  /**
+   * `referenciaSuffix` without its leading zeros, matched by *equality* as an
+   * alternative. BNC drops them from short references (shows `91243` for a
+   * receipt's `091243`), and `LIKE '%091243'` can never match that. Equality
+   * — not a shorter LIKE — so `191243` doesn't start matching. Only set
+   * when the suffix is all digits and actually starts with a zero.
+   */
+  referenciaUnpadded?: string;
   dateRange: { start: Date; end: Date };
   /**
    * Filters on the `used` flag when set. Left `undefined` on the payment

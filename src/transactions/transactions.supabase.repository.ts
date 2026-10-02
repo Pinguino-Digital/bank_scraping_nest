@@ -80,8 +80,17 @@ export class TransactionsSupabaseRepository extends TransactionsRepository {
       .getClient()
       .from(TABLE)
       .select('*')
-      .eq('account_name', query.accountName)
-      .like('referencia', `%${query.referenciaSuffix}`)
+      .eq('account_name', query.accountName);
+
+    // Only set when the suffix is all digits (see toUnpaddedReference), so
+    // both values are safe to splice into the filter string.
+    dbQuery = query.referenciaUnpadded
+      ? dbQuery.or(
+          `referencia.like.%${query.referenciaSuffix},referencia.eq.${query.referenciaUnpadded}`,
+        )
+      : dbQuery.like('referencia', `%${query.referenciaSuffix}`);
+
+    dbQuery = dbQuery
       .gte('fecha', query.dateRange.start.toISOString())
       .lte('fecha', query.dateRange.end.toISOString());
 
