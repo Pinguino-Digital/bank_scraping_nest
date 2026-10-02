@@ -491,7 +491,7 @@ export class BdvScraper implements IBankScraper {
 
     while (Date.now() < deadline) {
       if ((await rows.count().catch(() => 0)) > 0) return 'rows';
-      const text = await modal.innerText().catch(() => '');
+      const text = await modal.innerText({ timeout: 1_000 }).catch(() => '');
       if (BDV_NO_MOVEMENTS_TEXT.test(text)) return 'empty';
       await page.waitForTimeout(MOVEMENTS_POLL_INTERVAL_MS);
     }
@@ -520,7 +520,7 @@ export class BdvScraper implements IBankScraper {
         // What BDV put on screen instead — this is also where the real
         // wording of its "no movements" notice will show up, if it has one.
         const text = this.redact(
-          ((await modal.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+          ((await modal.innerText({ timeout: 1_000 }).catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 300),
         );
         this.logger.warn(`[diag:movements] modal=${JSON.stringify(text)}`);
         throw new Error(`movements did not load within ${BDV_MOVEMENTS_TIMEOUT_MS / 1000}s`);
