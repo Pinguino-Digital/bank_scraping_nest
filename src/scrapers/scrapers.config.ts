@@ -82,6 +82,24 @@ export const BDV_LOGOUT_CONFIRMATION_TEXT = /sesi[oó]n\s+finaliz/i;
 export const BDV_ACTIVE_SESSION_TEXT = /sesi[oó]n activa/i;
 
 /**
+ * BDV's own "this account has no movements" notice inside the per-account
+ * modal. Not yet seen live — the wording here is a tolerant guess. A modal
+ * that shows neither rows nor this notice is reported as `scrape_failed`
+ * (with the modal's text in a `[diag:movements]` log line, which is where
+ * the real wording will come from), never as an empty account: under load
+ * BDV routinely renders the table seconds before its rows.
+ */
+export const BDV_NO_MOVEMENTS_TEXT =
+  /no (posee|hay|existen|se encontraron|tiene|registra) (movimientos|transacciones|operaciones)|sin movimientos/i;
+
+/**
+ * How long the movements modal may take to fill in. The old 5s wait expired
+ * in ~28% of peak-hour reads (2026-09-30 → 10-02) and was taken as "0
+ * movements", answering 404 for payments that had posted.
+ */
+export const BDV_MOVEMENTS_TIMEOUT_MS = 20_000;
+
+/**
  * Wall-clock budget for one browser session, held under browserless's
  * `CONNECTION_TIMEOUT` (180s in production) — it kills the browser mid-flight
  * when exceeded, turning a recoverable failure into a dead session. A retry

@@ -11,6 +11,8 @@ import {
   BDV_LOGOUT_CONFIRMATION_TEXT,
   BDV_LOGOUT_CONTROLS,
   BDV_LOGOUT_TEXT,
+  BDV_MOVEMENTS_TIMEOUT_MS,
+  BDV_NO_MOVEMENTS_TEXT,
   BDV_SELECTORS,
   BDV_URL,
   DEFAULT_MAX_PAGES,
@@ -30,6 +32,8 @@ const LOGOUT_DIALOG_TIMEOUT_MS = 1_500;
 const LOGOUT_VERIFY_TIMEOUT_MS = 15_000;
 /** Gap between checks while confirming the logout landed. */
 const LOGOUT_POLL_INTERVAL_MS = 400;
+/** Gap between checks while waiting for the movements modal to fill in. */
+const MOVEMENTS_POLL_INTERVAL_MS = 400;
 /** Shared wording so the API message and the logs name the same condition. */
 const ACTIVE_SESSION_MESSAGE = 'BDV refused login: a previous session is still open';
 
@@ -396,6 +400,7 @@ export class BdvScraper implements IBankScraper {
 
   private async scrapeTransactions(page: Page): Promise<RawTransaction[]> {
     const transactions: RawTransaction[] = [];
+    const failedAccounts: string[] = [];
     try {
       this.logger.log('Scraping transactions');
       const rows = page.locator(BDV_SELECTORS.positionTable);
@@ -403,42 +408,99 @@ export class BdvScraper implements IBankScraper {
 
       for (let i = 0; i < rowCount; i++) {
         const row = rows.nth(i);
+        const modal = page.locator(BDV_SELECTORS.modalContainer).first();
+        let account = `row ${i}`;
         try {
-          const account = (await row.locator(BDV_SELECTORS.accountCell).innerText()).trim();
+          account = (await row.locator(BDV_SELECTORS.accountCell).innerText()).trim();
           this.logger.log(`Processing account: ${account}`);
 
           await row.locator(BDV_SELECTORS.subjectIcon).first().click();
-
-          const modal = page.locator(BDV_SELECTORS.modalContainer).first();
           await modal.waitFor({ state: 'visible', timeout: 5_000 });
 
           const modalTransactions = await this.extractTransactionsFromModal(page, modal, account);
           transactions.push(...modalTransactions);
-
-          await modal.locator(BDV_SELECTORS.closeButton).first().click();
-          await modal.waitFor({ state: 'hidden', timeout: 5_000 });
         } catch (error) {
-          this.logger.warn(`Error processing account row: ${(error as Error).message}`);
+          // An account we couldn't read may hold the very payment being
+          // validated, so it can't count as "no movements" — but the other
+          // accounts' rows are still worth reading and saving.
+          failedAccounts.push(this.redact(account));
+          this.logger.warn(`Error processing account row: ${(error as Error).message.split('\n')[0]}`);
+        } finally {
+          // A modal left open covers the position table and makes every
+          // following row's click time out too.
+          await this.closeModal(page, modal);
         }
       }
-
-      this.logger.log(`Scraped ${transactions.length} transactions`);
-      return transactions;
     } catch (error) {
-      // Per-row failures above stay non-fatal — partial data is still data.
-      // Reaching here means the table itself could not be read, which is the
-      // same "couldn't look" condition as a failed login and must not be
-      // reported to callers as an empty result set.
+      // Reaching here means the position table itself could not be read,
+      // which is the same "couldn't look" condition as a failed login and
+      // must not be reported to callers as an empty result set.
       const message = (error as Error).message.split('\n')[0];
       this.logger.error(`Transaction scraping failed: ${message}`);
       await this.dumpPageState(page, 'scrape');
-      throw new ScraperUnavailableError('BDV', 'scrape_failed', `BDV scrape failed: ${message}`);
+      throw new ScraperUnavailableError('BDV', 'scrape_failed', `BDV scrape failed: ${message}`, transactions);
     }
+
+    if (failedAccounts.length > 0) {
+      this.logger.error(
+        `Could not read ${failedAccounts.length} account(s) (${failedAccounts.join(', ')}) — ` +
+          `reporting scrape_failed with ${transactions.length} partial transaction(s)`,
+      );
+      throw new ScraperUnavailableError(
+        'BDV',
+        'scrape_failed',
+        `BDV scrape failed: could not read ${failedAccounts.length} account(s)`,
+        transactions,
+      );
+    }
+
+    this.logger.log(`Scraped ${transactions.length} transactions`);
+    return transactions;
+  }
+
+  /** Best-effort: the close button first, Escape as a fallback. */
+  private async closeModal(page: Page, modal: Locator): Promise<void> {
+    if (!(await modal.isVisible().catch(() => false))) return;
+    await modal
+      .locator(BDV_SELECTORS.closeButton)
+      .first()
+      .click({ timeout: 5_000 })
+      .catch(() => page.keyboard.press('Escape'))
+      .catch(() => undefined);
+    await modal.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {
+      this.logger.warn('Movements modal did not close');
+    });
+  }
+
+  /**
+   * Waits for the movements modal to commit to an answer: rows, or BDV's
+   * explicit "no movements" notice. The table container renders before its
+   * rows (async data binding), and under load the gap ran past the old 5s
+   * wait — which was then taken as "no movements", so payments that had
+   * posted were answered with 404. Neither showing up is "couldn't look".
+   *
+   * Bounded by the session budget too, leaving room for the logout: a
+   * browser killed by browserless mid-run strands an open bank session.
+   */
+  private async awaitModalRows(page: Page, modal: Locator): Promise<'rows' | 'empty' | 'timeout'> {
+    const rows = modal.locator(BDV_SELECTORS.transactionRows);
+    const deadline = Math.min(
+      Date.now() + BDV_MOVEMENTS_TIMEOUT_MS,
+      this.sessionDeadline - LOGOUT_VERIFY_TIMEOUT_MS,
+    );
+
+    while (Date.now() < deadline) {
+      if ((await rows.count().catch(() => 0)) > 0) return 'rows';
+      const text = await modal.innerText().catch(() => '');
+      if (BDV_NO_MOVEMENTS_TEXT.test(text)) return 'empty';
+      await page.waitForTimeout(MOVEMENTS_POLL_INTERVAL_MS);
+    }
+    return 'timeout';
   }
 
   private async extractTransactionsFromModal(
     page: Page,
-    modal: ReturnType<Page['locator']>,
+    modal: Locator,
     account: string,
   ): Promise<RawTransaction[]> {
     const transactions: RawTransaction[] = [];
@@ -449,14 +511,20 @@ export class BdvScraper implements IBankScraper {
         state: 'visible',
         timeout: 5_000,
       });
-      // The table container renders before its rows (async data binding) —
-      // wait for the first row to attach so we don't count 0 on a race.
-      // A real empty result set just times out here, which is fine.
-      await modal
-        .locator(BDV_SELECTORS.transactionRows)
-        .first()
-        .waitFor({ state: 'attached', timeout: 5_000 })
-        .catch(() => undefined);
+      const outcome = await this.awaitModalRows(page, modal);
+      if (outcome === 'empty') {
+        this.logger.log(`BDV reports no movements for account ${this.redact(account)}`);
+        break;
+      }
+      if (outcome === 'timeout') {
+        // What BDV put on screen instead — this is also where the real
+        // wording of its "no movements" notice will show up, if it has one.
+        const text = this.redact(
+          ((await modal.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+        );
+        this.logger.warn(`[diag:movements] modal=${JSON.stringify(text)}`);
+        throw new Error(`movements did not load within ${BDV_MOVEMENTS_TIMEOUT_MS / 1000}s`);
+      }
       const rows = modal.locator(BDV_SELECTORS.transactionRows);
       const rowCount = await rows.count();
 

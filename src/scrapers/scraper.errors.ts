@@ -1,3 +1,5 @@
+import { RawTransaction } from './scraper.interface';
+
 /**
  * Raised when a scrape could not *look* at the bank at all — a failed login,
  * an unreachable site, a session killed mid-flight.
@@ -17,6 +19,13 @@ export class ScraperUnavailableError extends Error {
     /** Machine-readable cause, surfaced to API callers for metrics. */
     readonly reason: ScrapeFailureReason,
     message: string,
+    /**
+     * What *was* read before the failure — e.g. one account's movements when
+     * another account's modal never loaded. Not proof of absence (the failed
+     * part may hold the payment), but proof of presence for whatever it does
+     * contain, so callers save it and can still answer "found".
+     */
+    readonly partialTransactions: RawTransaction[] = [],
   ) {
     super(message);
     this.name = 'ScraperUnavailableError';

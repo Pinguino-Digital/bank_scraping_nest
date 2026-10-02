@@ -17,7 +17,7 @@ import { ScraperUnavailableError, requiresManualReview } from '../scrapers/scrap
 import { parseQueryDateToDayRange } from '../scrapers/date.util';
 import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from './transaction-mapper.util';
-import { TransactionRecord } from './transaction.types';
+import { TransactionRecord, ValidateTransactionQuery } from './transaction.types';
 
 // The receiving bank's internal reference for a transfer often differs from
 // the one shown on the payer's own receipt — in practice only the trailing
@@ -108,15 +108,15 @@ export class TransactionsService {
     // re-use with a clear 409 instead of the row being invisible and falling
     // through to an ambiguous 404 + a needless bank scrape. When the caller
     // explicitly wants an already-used row (get_used=true), keep filtering.
-    const lookupUsed = dto.get_used ? true : undefined;
-
-    const existing = await this.transactionsRepository.findOneForValidate({
+    const lookup: ValidateTransactionQuery = {
       accountName: dto.account_name,
       referenciaSuffix,
       dateRange,
-      used: lookupUsed,
+      used: dto.get_used ? true : undefined,
       monto: dto.monto,
-    });
+    };
+
+    const existing = await this.transactionsRepository.findOneForValidate(lookup);
     if (existing) {
       return this.resolveMatch(existing, dto);
     }
@@ -147,10 +147,23 @@ export class TransactionsService {
       // one retryable and one not. Anything else (e.g. the 429 cooldown)
       // is already a deliberate answer and propagates untouched.
       if (error instanceof ScraperUnavailableError) {
+        await this.accountsService.recordScrapeOutcome(dto.account_name, error.reason);
+
+        // Part of the bank may still have been read (one account's modal
+        // loaded, another's didn't). That part is real data: save it, and if
+        // the payment is in it, the answer is "found" — a failure elsewhere
+        // doesn't change that. Only its absence stays inconclusive.
+        if (error.partialTransactions.length > 0) {
+          const parsed = mapRawTransactions(error.partialTransactions, account.bank, account.accountName);
+          const saved = await this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
+          this.logger.log(`Saved ${saved} new transaction(s) for '${dto.account_name}' from a partial scrape`);
+          const found = await this.findAfterScrape(lookup);
+          if (found) return this.resolveMatch(found, dto);
+        }
+
         this.logger.error(
           `Scrape of '${dto.account_name}' failed (${error.reason}) — reporting 503: ${error.message}`,
         );
-        await this.accountsService.recordScrapeOutcome(dto.account_name, error.reason);
         // `manual_review` tells the platform a retry won't help: route this
         // payment to a person instead of looping on the endpoint.
         const manualReview = requiresManualReview(error.reason);
@@ -170,23 +183,7 @@ export class TransactionsService {
     }
     this.logger.log(`Saved ${newTransactionsSaved} new transaction(s) for '${dto.account_name}'`);
 
-    let afterScrape: TransactionRecord | null = null;
-    for (let attempt = 1; attempt <= POST_SCRAPE_LOOKUP_RETRIES; attempt++) {
-      afterScrape = await this.transactionsRepository.findOneForValidate({
-        accountName: dto.account_name,
-        referenciaSuffix,
-        dateRange,
-        used: lookupUsed,
-        monto: dto.monto,
-      });
-      if (afterScrape) break;
-      if (attempt < POST_SCRAPE_LOOKUP_RETRIES) {
-        this.logger.warn(
-          `Transaction not visible yet after scraping '${dto.account_name}' (attempt ${attempt}/${POST_SCRAPE_LOOKUP_RETRIES}) — retrying`,
-        );
-        await sleep(POST_SCRAPE_LOOKUP_DELAY_MS);
-      }
-    }
+    const afterScrape = await this.findAfterScrape(lookup);
     if (!afterScrape) {
       // Reached only when the scrape genuinely succeeded, so this now means
       // what it says: we looked, and the transaction is not there.
@@ -194,6 +191,21 @@ export class TransactionsService {
     }
 
     return this.resolveMatch(afterScrape, dto);
+  }
+
+  /** The lookup right after a scrape's insert — see POST_SCRAPE_LOOKUP_RETRIES. */
+  private async findAfterScrape(lookup: ValidateTransactionQuery): Promise<TransactionRecord | null> {
+    for (let attempt = 1; attempt <= POST_SCRAPE_LOOKUP_RETRIES; attempt++) {
+      const found = await this.transactionsRepository.findOneForValidate(lookup);
+      if (found) return found;
+      if (attempt < POST_SCRAPE_LOOKUP_RETRIES) {
+        this.logger.warn(
+          `Transaction not visible yet after scraping '${lookup.accountName}' (attempt ${attempt}/${POST_SCRAPE_LOOKUP_RETRIES}) — retrying`,
+        );
+        await sleep(POST_SCRAPE_LOOKUP_DELAY_MS);
+      }
+    }
+    return null;
   }
 
   /**

@@ -17,6 +17,7 @@ describe('TransactionsService.validate', () => {
     const repository = {
       findOneForValidate: jest.fn().mockResolvedValue(found),
       bulkInsertIgnoringDuplicates: jest.fn().mockResolvedValue(0),
+      markUsed: jest.fn().mockResolvedValue(undefined),
     };
     const accounts = {
       getDecryptedByName: jest.fn().mockResolvedValue({ bank: 'BDV', accountName: 'adrian-bdv' }),
@@ -76,6 +77,53 @@ describe('TransactionsService.validate', () => {
     const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
 
     expect(error.getResponse()).toMatchObject({ manual_review: false });
+  });
+
+  describe('when part of the bank was read before the scrape failed', () => {
+    const partial = [
+      {
+        cuenta: '0102',
+        fechaRaw: '15-09-2026 10:00',
+        referencia: '007337070174',
+        descripcion: 'PAGO MOVIL',
+        tipo: 'NC',
+        montoRaw: '100,00',
+        saldoRaw: '1.000,00',
+      },
+    ];
+    const failure = () =>
+      Promise.reject(new ScraperUnavailableError('BDV', 'scrape_failed', 'one account did not load', partial));
+
+    function buildPartial() {
+      const built = build(failure);
+      built.accounts.getDecryptedByName.mockResolvedValue({ bank: 'vzla', accountName: 'adrian-bdv' });
+      return built;
+    }
+
+    it('saves what was read and answers "found" when the payment is in it', async () => {
+      const { service, repository } = buildPartial();
+      repository.findOneForValidate
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue({ id: 7, used: false, referencia: '007337070174' });
+
+      const result = await service.validate({ ...(dto as object), set_used: true } as never);
+
+      expect(result).toMatchObject({ success: true, data: { referencia: '007337070174', used: true } });
+      expect(repository.bulkInsertIgnoringDuplicates).toHaveBeenCalledWith([
+        expect.objectContaining({ referencia: '007337070174', accountName: 'adrian-bdv' }),
+      ]);
+      expect(repository.markUsed).toHaveBeenCalledWith(7);
+    });
+
+    it('still answers 503 when the payment is not in the part that was read', async () => {
+      const { service, repository } = buildPartial();
+
+      const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
+
+      expect(repository.bulkInsertIgnoringDuplicates).toHaveBeenCalled();
+      expect(error).toBeInstanceOf(ServiceUnavailableException);
+      expect(error.getResponse()).toMatchObject({ reason: 'scrape_failed' });
+    });
   });
 
   it('records a successful scrape so a previous manual-review flag is cleared', async () => {

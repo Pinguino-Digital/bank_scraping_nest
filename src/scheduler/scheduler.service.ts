@@ -87,6 +87,28 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
               );
               if (error instanceof ScraperUnavailableError) {
                 await this.accountsService.recordScrapeOutcome(account.accountName, error.reason);
+                // Whatever was read before the failure is still real data.
+                if (error.partialTransactions.length > 0) {
+                  const parsed = mapRawTransactions(
+                    error.partialTransactions,
+                    account.bank,
+                    account.accountName,
+                  );
+                  // Inside an interval callback a rejection here would go
+                  // unhandled, so a failed save only logs.
+                  await this.transactionsRepository
+                    .bulkInsertIgnoringDuplicates(parsed)
+                    .then((saved) =>
+                      this.logger.log(
+                        `[${account.accountName}] saved ${saved} new transaction(s) from a partial scrape`,
+                      ),
+                    )
+                    .catch((saveError: Error) =>
+                      this.logger.error(
+                        `[${account.accountName}] could not save partial scrape: ${saveError.message}`,
+                      ),
+                    );
+                }
               }
             }),
         ),
