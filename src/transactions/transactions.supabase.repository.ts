@@ -4,6 +4,7 @@ import { TransactionsRepository } from './transactions.repository';
 import {
   CreateTransactionData,
   ListTransactionsFilter,
+  MarkUsedResult,
   TransactionRecord,
   ValidateTransactionQuery,
 } from './transaction.types';
@@ -22,6 +23,7 @@ interface TransactionRow {
   saldo: string | null;
   scraped_at: string;
   used: boolean;
+  used_by: string | null;
 }
 
 function toRecord(row: TransactionRow): TransactionRecord {
@@ -37,6 +39,7 @@ function toRecord(row: TransactionRow): TransactionRecord {
     saldo: row.saldo === null ? null : Number(row.saldo),
     scrapedAt: row.scraped_at,
     used: row.used,
+    usedBy: row.used_by ?? null,
   };
 }
 
@@ -111,18 +114,40 @@ export class TransactionsSupabaseRepository extends TransactionsRepository {
     return data ? toRecord(data as TransactionRow) : null;
   }
 
-  async markUsed(id: number): Promise<void> {
-    const { error } = await this.supabase
+  async markUsed(id: number, usedBy: string | null): Promise<MarkUsedResult> {
+    // `used = false` in the WHERE makes this a compare-and-set: of two
+    // concurrent claims only one gets the row back.
+    const { data, error } = await this.supabase
       .getClient()
       .from(TABLE)
-      .update({ used: true })
-      .eq('id', id);
+      .update({ used: true, used_by: usedBy })
+      .eq('id', id)
+      .eq('used', false)
+      .select('*')
+      .maybeSingle();
 
     if (error) {
       throw new InternalServerErrorException(
         `Error marking transaction ${id} as used: ${error.message}`,
       );
     }
+    if (data) {
+      return { claimed: true, record: toRecord(data as TransactionRow) };
+    }
+
+    const { data: current, error: readError } = await this.supabase
+      .getClient()
+      .from(TABLE)
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (readError) {
+      throw new InternalServerErrorException(
+        `Error reading transaction ${id} after a lost claim: ${readError.message}`,
+      );
+    }
+    return { claimed: false, record: toRecord(current as TransactionRow) };
   }
 
   async bulkInsertIgnoringDuplicates(

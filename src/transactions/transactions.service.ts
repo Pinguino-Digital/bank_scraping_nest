@@ -72,6 +72,20 @@ function formatValidateResponse(t: TransactionRecord) {
   return { success: true, data: toValidateData(t) };
 }
 
+/** The used row was consumed by this same caller (see resolveMatch). Never true without a `used_by`. */
+function isOwnClaim(t: TransactionRecord, dto: ValidateTransactionDto): boolean {
+  return !!dto.set_used && !!dto.used_by && t.usedBy === dto.used_by;
+}
+
+function alreadyUsed(t: TransactionRecord): ConflictException {
+  return new ConflictException({
+    success: false,
+    reason: 'already_used',
+    message: 'Transaction already used.',
+    data: toValidateData(t),
+  });
+}
+
 @Injectable()
 export class TransactionsService {
   private readonly logger = new Logger(TransactionsService.name);
@@ -83,17 +97,20 @@ export class TransactionsService {
     private readonly accountLock: AccountLockService,
   ) {}
 
-  async list(dto: ListTransactionsDto): Promise<TransactionRecord[]> {
+  async list(dto: ListTransactionsDto): Promise<Omit<TransactionRecord, 'usedBy'>[]> {
     // Filtering happens in the query itself now, unlike the original which
     // fetched `limit` rows first and then filtered in Python (silently
     // shrinking the effective page size whenever a filter was applied).
-    return this.transactionsRepository.findMany({
+    const records = await this.transactionsRepository.findMany({
       limit: dto.limit,
       offset: dto.offset,
       cuenta: dto.cuenta,
       accountName: dto.account_name,
       referencia: dto.referencia,
     });
+    // `usedBy` is internal (see resolveMatch) — keep this response exactly
+    // as the other projects that consume it have always seen it.
+    return records.map(({ usedBy: _usedBy, ...record }) => record);
   }
 
   /**
@@ -226,6 +243,13 @@ export class TransactionsService {
    * different projects: the `used` flag is global (one transaction, one use
    * system-wide), so on the payment path an already-used row is rejected
    * with 409 rather than silently re-validated.
+   *
+   * The one exception is the claim's own retry. A caller whose request was
+   * cut off mid-scrape (connection reset, client timeout) never sees the 200,
+   * but the scrape carries on and consumes the transaction anyway; its retry
+   * then hit our own 409 and the payment was lost — used, never credited.
+   * Passing the same `used_by` on the retry is how the caller proves the
+   * claim was its own, and gets the 200 it missed.
    */
   private async resolveMatch(t: TransactionRecord, dto: ValidateTransactionDto) {
     // Payment path (get_used=false): if it's already used, it was claimed
@@ -233,18 +257,24 @@ export class TransactionsService {
     // the caller can show "ya utilizada" instead of confusing it with an
     // invalid/nonexistent reference (404).
     if (!dto.get_used && t.used) {
-      throw new ConflictException({
-        success: false,
-        reason: 'already_used',
-        message: 'Transaction already used.',
-        data: toValidateData(t),
-      });
+      if (isOwnClaim(t, dto)) return this.replayClaim(t);
+      throw alreadyUsed(t);
     }
 
     if (dto.set_used && !t.used) {
-      await this.transactionsRepository.markUsed(t.id);
-      t.used = true;
+      const { claimed, record } = await this.transactionsRepository.markUsed(t.id, dto.used_by ?? null);
+      // Lost a race to a concurrent claim: same verdict as finding it used.
+      if (!claimed) {
+        if (isOwnClaim(record, dto)) return this.replayClaim(record);
+        throw alreadyUsed(record);
+      }
+      return formatValidateResponse(record);
     }
+    return formatValidateResponse(t);
+  }
+
+  private replayClaim(t: TransactionRecord) {
+    this.logger.warn(`Transaction ${t.id} already claimed by '${t.usedBy}' — replaying the claim`);
     return formatValidateResponse(t);
   }
 }

@@ -17,7 +17,10 @@ describe('TransactionsService.validate', () => {
     const repository = {
       findOneForValidate: jest.fn().mockResolvedValue(found),
       bulkInsertIgnoringDuplicates: jest.fn().mockResolvedValue(0),
-      markUsed: jest.fn().mockResolvedValue(undefined),
+      markUsed: jest.fn().mockImplementation(async (id: number, usedBy: string | null) => ({
+        claimed: true,
+        record: { id, used: true, usedBy, referencia: '007337070174' },
+      })),
     };
     const accounts = {
       getDecryptedByName: jest.fn().mockResolvedValue({ bank: 'BDV', accountName: 'adrian-bdv' }),
@@ -112,7 +115,7 @@ describe('TransactionsService.validate', () => {
       expect(repository.bulkInsertIgnoringDuplicates).toHaveBeenCalledWith([
         expect.objectContaining({ referencia: '007337070174', accountName: 'adrian-bdv' }),
       ]);
-      expect(repository.markUsed).toHaveBeenCalledWith(7);
+      expect(repository.markUsed).toHaveBeenCalledWith(7, null);
     });
 
     it('still answers 503 when the payment is not in the part that was read', async () => {
@@ -187,6 +190,108 @@ describe('TransactionsService.validate', () => {
     expect(repository.findOneForValidate).toHaveBeenCalledWith(
       expect.objectContaining({ referenciaSuffix: '091243', referenciaUnpadded: '91243' }),
     );
+  });
+});
+
+describe('TransactionsService.validate — consuming a transaction', () => {
+  const claim = {
+    account_name: 'BNC-ALEXANDRA',
+    reference: '132247',
+    date: '2026-10-12',
+    set_used: true,
+    get_used: false,
+    used_by: 'siembra:25200',
+  };
+
+  function build(found: unknown) {
+    const repository = {
+      findOneForValidate: jest.fn().mockResolvedValue(found),
+      bulkInsertIgnoringDuplicates: jest.fn().mockResolvedValue(0),
+      markUsed: jest.fn(),
+    };
+    const scrape = jest.fn();
+    const service = new TransactionsService(
+      repository as never,
+      { getDecryptedByName: jest.fn(), recordScrapeOutcome: jest.fn() } as never,
+      { create: jest.fn().mockReturnValue({ scrapeAndReturn: scrape }) } as never,
+      new AccountLockService(),
+    );
+    return { service, repository, scrape };
+  }
+
+  it('stamps the claimant on the transaction it consumes', async () => {
+    const { service, repository } = build({ id: 7, used: false, usedBy: null, referencia: '7640132247' });
+    repository.markUsed.mockResolvedValue({
+      claimed: true,
+      record: { id: 7, used: true, usedBy: 'siembra:25200', referencia: '7640132247' },
+    });
+
+    const result = await service.validate(claim as never);
+
+    expect(repository.markUsed).toHaveBeenCalledWith(7, 'siembra:25200');
+    expect(result).toMatchObject({ success: true, data: { used: true } });
+  });
+
+  it("answers 200 to the claimant's own retry after its first call was cut off", async () => {
+    // 2026-10-12: the worker's call was reset at 30s, the scrape finished at
+    // 50s and consumed the transaction, and the retry got a 409 — the
+    // payment ended up used and never credited.
+    const { service, repository, scrape } = build({
+      id: 7,
+      used: true,
+      usedBy: 'siembra:25200',
+      referencia: '7640132247',
+    });
+
+    const result = await service.validate(claim as never);
+
+    expect(result).toMatchObject({ success: true, data: { referencia: '7640132247', used: true } });
+    expect(repository.markUsed).not.toHaveBeenCalled();
+    expect(scrape).not.toHaveBeenCalled();
+  });
+
+  it('still answers 409 to anyone else, even with a used_by of their own', async () => {
+    const { service } = build({ id: 7, used: true, usedBy: 'siembra:25200', referencia: 'x' });
+
+    await expect(
+      service.validate({ ...claim, used_by: 'siembra:25201' } as never),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('never treats an unlabelled claim as a replay', async () => {
+    const { service } = build({ id: 7, used: true, usedBy: null, referencia: 'x' });
+
+    await expect(
+      service.validate({ ...claim, used_by: undefined } as never),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('a lookup that does not consume never replays, even with the same used_by', async () => {
+    const { service } = build({ id: 7, used: true, usedBy: 'siembra:25200', referencia: 'x' });
+
+    await expect(
+      service.validate({ ...claim, set_used: false } as never),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('answers 409 when a concurrent claim consumes it first', async () => {
+    const { service, repository } = build({ id: 7, used: false, usedBy: null, referencia: 'x' });
+    repository.markUsed.mockResolvedValue({
+      claimed: false,
+      record: { id: 7, used: true, usedBy: 'juegoculebrita:99', referencia: 'x' },
+    });
+
+    await expect(service.validate(claim as never)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('answers 200 when the concurrent claim that won was its own', async () => {
+    const { service, repository } = build({ id: 7, used: false, usedBy: null, referencia: 'x' });
+    repository.markUsed.mockResolvedValue({
+      claimed: false,
+      record: { id: 7, used: true, usedBy: 'siembra:25200', referencia: 'x' },
+    });
+
+    await expect(service.validate(claim as never)).resolves.toMatchObject({ success: true });
   });
 });
 

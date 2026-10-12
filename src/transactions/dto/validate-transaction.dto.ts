@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
-import { IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString, Matches } from 'class-validator';
+import { IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 
 // Reads the ORIGINAL raw query value (`obj[key]`), not `value` — with the
 // global ValidationPipe's `enableImplicitConversion: true`, class-transformer
@@ -64,4 +64,17 @@ export class ValidateTransactionDto {
   @Type(() => Number)
   @IsNumber()
   monto?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Who is consuming the transaction (with `set_used=true`), e.g. `siembra:25200`. ' +
+      'Makes the claim idempotent: if the call is cut off after the transaction was ' +
+      'marked used, retrying with the same `used_by` answers 200 instead of 409. ' +
+      'A different (or missing) `used_by` still gets the 409.',
+  })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  used_by?: string;
 }

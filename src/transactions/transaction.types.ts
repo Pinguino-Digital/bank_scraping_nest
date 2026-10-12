@@ -10,6 +10,8 @@ export interface TransactionRecord {
   saldo: number | null;
   scrapedAt: string;
   used: boolean;
+  /** Who consumed it (`used_by` on /transaction/validate); null for legacy or unlabelled claims. */
+  usedBy: string | null;
 }
 
 export interface CreateTransactionData {
@@ -62,4 +64,10 @@ export interface ValidateTransactionQuery {
   used?: boolean;
   /** Optional exact-amount check — narrows a short referenciaSuffix match. */
   monto?: number;
+}
+
+/** Outcome of `markUsed`: whether this call flipped the flag, and the row as it now stands. */
+export interface MarkUsedResult {
+  claimed: boolean;
+  record: TransactionRecord;
 }

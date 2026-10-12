@@ -1,6 +1,7 @@
 import {
   CreateTransactionData,
   ListTransactionsFilter,
+  MarkUsedResult,
   TransactionRecord,
   ValidateTransactionQuery,
 } from './transaction.types';
@@ -13,7 +14,12 @@ export abstract class TransactionsRepository {
     query: ValidateTransactionQuery,
   ): Promise<TransactionRecord | null>;
 
-  abstract markUsed(id: number): Promise<void>;
+  /**
+   * Atomically claims the transaction: flips `used` (stamping `usedBy`) only
+   * if it was still unused. `claimed` is false when another claim got there
+   * first; `record` is the row as it now stands either way.
+   */
+  abstract markUsed(id: number, usedBy: string | null): Promise<MarkUsedResult>;
 
   /**
    * Inserts new transactions, silently skipping ones that already exist
