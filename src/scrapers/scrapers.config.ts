@@ -233,22 +233,18 @@ export interface OutageBackoff {
  *
  * - BNC: failed logins (`login_failed` includes the site timing out). The
  *   2026-10-15 IP block followed a BNC outage callers kept retrying through.
- * - BDV: also the movements modal staying empty (`scrape_failed`), seen
- *   across all its accounts on 2026-10-15 from 18:50 UTC while logins still
- *   worked — the same retry pile-up that got BNC to block us.
+ * - BDV: off for now. Its accounts carry the projects, so even a degraded
+ *   BDV (2026-10-15 from 18:50 UTC the movements modal came up empty for
+ *   ~75% of scrapes) is worth trying every minute. To turn it back on:
+ *   `vzla: { reasons: new Set(['login_failed', 'scrape_failed']),
+ *   threshold: 3, minAccounts: 2, baseMs: 2 * 60_000, maxMs: BANK_BLOCK_PAUSE_MS }`
+ *   — minAccounts 2 so one account's bad password never pauses the rest.
  */
 export const OUTAGE_BACKOFF: Partial<Record<BankId, OutageBackoff>> = {
   bnc: {
     reasons: new Set(['login_failed']),
     threshold: 3,
     minAccounts: 1,
-    baseMs: 2 * 60_000,
-    maxMs: BANK_BLOCK_PAUSE_MS,
-  },
-  vzla: {
-    reasons: new Set(['login_failed', 'scrape_failed']),
-    threshold: 3,
-    minAccounts: 2,
     baseMs: 2 * 60_000,
     maxMs: BANK_BLOCK_PAUSE_MS,
   },

@@ -60,39 +60,22 @@ describe('BankPauseService', () => {
     });
   });
 
-  describe('BDV outages', () => {
-    it('pauses when the movements stop loading across accounts', () => {
+  describe('BDV', () => {
+    it('keeps scraping through an outage — its backoff is off for now', () => {
       const pauses = new BankPauseService();
-      pauses.recordFailure('vzla', 'VENEZUELA RAYMAR', 'scrape_failed');
-      pauses.recordFailure('vzla', 'llave-bdv-4', 'scrape_failed');
-      expect(pauses.pausedFor('vzla')).toBeNull();
-
-      pauses.recordFailure('vzla', 'adrian-bdv', 'scrape_failed');
-      expect(pauses.pausedFor('vzla')).toEqual({ reason: 'scrape_failed', remainingMs: 2 * MIN });
-    });
-
-    it('never pauses every account over one account failing — a changed password is not an outage', () => {
-      const pauses = new BankPauseService();
-      for (let i = 0; i < 10; i++) pauses.recordFailure('vzla', 'llave-bdv-4', 'login_failed');
+      for (const account of ['VENEZUELA RAYMAR', 'llave-bdv-4', 'adrian-bdv', 'VENEZUELA RAYMAR']) {
+        pauses.recordFailure('vzla', account, 'scrape_failed');
+        pauses.recordFailure('vzla', account, 'login_failed');
+      }
 
       expect(pauses.pausedFor('vzla')).toBeNull();
     });
 
-    it('pauses once that run spreads to a second account', () => {
+    it('still pauses on a firewall block', () => {
       const pauses = new BankPauseService();
-      for (let i = 0; i < 3; i++) pauses.recordFailure('vzla', 'llave-bdv-4', 'scrape_failed');
-      pauses.recordFailure('vzla', 'adrian-bdv', 'scrape_failed');
+      pauses.recordFailure('vzla', 'adrian-bdv', 'ip_blocked');
 
-      expect(pauses.pausedFor('vzla')?.remainingMs).toBe(4 * MIN);
-    });
-
-    it('ignores an active session — that is one account, not the bank', () => {
-      const pauses = new BankPauseService();
-      pauses.recordFailure('vzla', 'VENEZUELA RAYMAR', 'active_session');
-      pauses.recordFailure('vzla', 'llave-bdv-4', 'active_session');
-      pauses.recordFailure('vzla', 'adrian-bdv', 'active_session');
-
-      expect(pauses.pausedFor('vzla')).toBeNull();
+      expect(pauses.pausedFor('vzla')?.reason).toBe('ip_blocked');
     });
   });
 });
