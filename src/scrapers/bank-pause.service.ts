@@ -17,8 +17,8 @@ export interface BankPause {
  *   BNC's block page answered a fresh login attempt every ~30s for hours.
  * - An outage: that block followed a short BNC outage (16:06–16:08 UTC)
  *   during which callers kept retrying, so logins quadrupled right as the
- *   site came back. After OUTAGE_BACKOFF's threshold of consecutive failed
- *   logins the bank pauses, longer each time, until a login succeeds.
+ *   site came back. Once a run of failures meets the bank's OUTAGE_BACKOFF
+ *   the bank pauses, longer each time, until a scrape succeeds.
  *
  * While paused nothing logs into the bank; when the pause ends a single
  * scrape probes it. Shared between `TransactionsService.validate()` and the
@@ -29,28 +29,36 @@ export interface BankPause {
 export class BankPauseService {
   private readonly logger = new Logger(BankPauseService.name);
   private readonly pauses = new Map<BankId, { until: number; reason: ScrapeFailureReason }>();
-  private readonly consecutiveLoginFailures = new Map<BankId, number>();
+  /** The bank's current run of outage-like failures, oldest first. */
+  private readonly failureRuns = new Map<BankId, string[]>();
 
-  recordFailure(bank: BankId, reason: ScrapeFailureReason): void {
+  recordFailure(bank: BankId, accountName: string, reason: ScrapeFailureReason): void {
     if (reason === 'ip_blocked') {
       this.pause(bank, BANK_BLOCK_PAUSE_MS, reason, `${bank} blocked our IP`);
       return;
     }
 
     const backoff = OUTAGE_BACKOFF[bank];
-    if (reason !== 'login_failed' || !backoff) return;
+    if (!backoff?.reasons.has(reason)) return;
 
-    const failures = (this.consecutiveLoginFailures.get(bank) ?? 0) + 1;
-    this.consecutiveLoginFailures.set(bank, failures);
-    if (failures < backoff.threshold) return;
+    const run = [...(this.failureRuns.get(bank) ?? []), accountName];
+    this.failureRuns.set(bank, run);
+    const accounts = new Set(run).size;
+    if (run.length < backoff.threshold || accounts < backoff.minAccounts) return;
 
-    const ms = Math.min(backoff.baseMs * 2 ** (failures - backoff.threshold), backoff.maxMs);
-    this.pause(bank, ms, reason, `${failures} ${bank} logins failed in a row — the bank looks down`);
+    // Doubles from the first failure that met the threshold on.
+    const ms = Math.min(backoff.baseMs * 2 ** (run.length - backoff.threshold), backoff.maxMs);
+    this.pause(
+      bank,
+      ms,
+      reason,
+      `${run.length} ${bank} scrapes failed in a row across ${accounts} account(s) — the bank looks down`,
+    );
   }
 
-  /** A login got through: the bank is up, so the outage backoff starts over. */
+  /** A scrape got through: the bank is up, so the outage backoff starts over. */
   recordSuccess(bank: BankId): void {
-    this.consecutiveLoginFailures.delete(bank);
+    this.failureRuns.delete(bank);
     this.pauses.delete(bank);
   }
 

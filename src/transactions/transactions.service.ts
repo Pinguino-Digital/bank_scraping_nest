@@ -216,7 +216,7 @@ export class TransactionsService {
       // is already a deliberate answer and propagates untouched.
       if (error instanceof ScraperUnavailableError) {
         await this.accountsService.recordScrapeOutcome(dto.account_name, error.reason);
-        this.bankPause.recordFailure(account.bank, error.reason);
+        this.bankPause.recordFailure(account.bank, account.accountName, error.reason);
 
         // Part of the bank may still have been read (one account's modal
         // loaded, another's didn't). That part is real data: save it, and if

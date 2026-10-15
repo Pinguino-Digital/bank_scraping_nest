@@ -96,7 +96,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
               );
               if (error instanceof ScraperUnavailableError) {
                 await this.accountsService.recordScrapeOutcome(account.accountName, error.reason);
-                this.bankPause.recordFailure(account.bank, error.reason);
+                this.bankPause.recordFailure(account.bank, account.accountName, error.reason);
                 // Whatever was read before the failure is still real data.
                 if (error.partialTransactions.length > 0) {
                   const parsed = mapRawTransactions(

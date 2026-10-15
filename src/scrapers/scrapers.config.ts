@@ -5,6 +5,7 @@
  */
 
 import { BankId } from '../accounts/account.types';
+import { ScrapeFailureReason } from './scraper.errors';
 
 export const BDV_URL = 'https://bdvenlinea.banvenez.com/';
 
@@ -211,16 +212,44 @@ export function scrapeCooldownMs(bank: BankId): number {
  */
 export const BANK_BLOCK_PAUSE_MS = 15 * 60_000;
 
+export interface OutageBackoff {
+  /** Failures that, in a run, mean the bank itself is down. */
+  reasons: ReadonlySet<ScrapeFailureReason>;
+  /** Consecutive such failures (any account) before the bank pauses. */
+  threshold: number;
+  /**
+   * Distinct accounts the run must span: one account failing over and over
+   * (a changed password) is that account's problem, not an outage.
+   */
+  minAccounts: number;
+  baseMs: number;
+  maxMs: number;
+}
+
 /**
- * Backoff after consecutive failed logins (`login_failed`, which includes
- * the site timing out), per bank: from `threshold` failures in a row the
- * bank pauses `baseMs`, doubling with each further failure up to `maxMs`,
- * until a login succeeds. BNC only: it has few accounts, so a run of
- * failures means the site, not one account's bad password — with BDV's
- * many accounts one broken credential could pause them all.
+ * Backoff for a bank that looks down, per bank: once a run of failures
+ * meets `threshold` and `minAccounts`, the bank pauses `baseMs`, doubling
+ * with each further failure up to `maxMs`, until a scrape succeeds.
+ *
+ * - BNC: failed logins (`login_failed` includes the site timing out). The
+ *   2026-10-15 IP block followed a BNC outage callers kept retrying through.
+ * - BDV: also the movements modal staying empty (`scrape_failed`), seen
+ *   across all its accounts on 2026-10-15 from 18:50 UTC while logins still
+ *   worked — the same retry pile-up that got BNC to block us.
  */
-export const OUTAGE_BACKOFF: Partial<
-  Record<BankId, { threshold: number; baseMs: number; maxMs: number }>
-> = {
-  bnc: { threshold: 3, baseMs: 2 * 60_000, maxMs: BANK_BLOCK_PAUSE_MS },
+export const OUTAGE_BACKOFF: Partial<Record<BankId, OutageBackoff>> = {
+  bnc: {
+    reasons: new Set(['login_failed']),
+    threshold: 3,
+    minAccounts: 1,
+    baseMs: 2 * 60_000,
+    maxMs: BANK_BLOCK_PAUSE_MS,
+  },
+  vzla: {
+    reasons: new Set(['login_failed', 'scrape_failed']),
+    threshold: 3,
+    minAccounts: 2,
+    baseMs: 2 * 60_000,
+    maxMs: BANK_BLOCK_PAUSE_MS,
+  },
 };
