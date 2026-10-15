@@ -1,6 +1,7 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { TransactionsService, toUnpaddedReference } from './transactions.service';
 import { AccountLockService, ScrapeCooldownException } from '../scrapers/account-lock.service';
+import { BankPauseService } from '../scrapers/bank-pause.service';
 import { ScraperUnavailableError } from '../scrapers/scraper.errors';
 
 /**
@@ -26,13 +27,15 @@ describe('TransactionsService.validate', () => {
       getDecryptedByName: jest.fn().mockResolvedValue({ bank: 'BDV', accountName: 'adrian-bdv' }),
       recordScrapeOutcome: jest.fn().mockResolvedValue(undefined),
     };
+    const scrapeMock = jest.fn(scrape);
     const service = new TransactionsService(
       repository as never,
       accounts as never,
-      { create: jest.fn().mockReturnValue({ scrapeAndReturn: scrape }) } as never,
+      { create: jest.fn().mockReturnValue({ scrapeAndReturn: scrapeMock }) } as never,
       new AccountLockService(),
+      new BankPauseService(),
     );
-    return { service, repository, accounts };
+    return { service, repository, accounts, scrape: scrapeMock };
   }
 
   it('reports a failed scrape as 503, not as a missing transaction', async () => {
@@ -80,6 +83,60 @@ describe('TransactionsService.validate', () => {
     const error = (await service.validate(dto).catch((e: unknown) => e)) as ServiceUnavailableException;
 
     expect(error.getResponse()).toMatchObject({ manual_review: false });
+  });
+
+  describe("when the bank's firewall blocks our IP", () => {
+    const blocked = () =>
+      Promise.reject(new ScraperUnavailableError('BNC', 'ip_blocked', "BNC's firewall blocked our IP"));
+
+    function buildBlocked() {
+      const built = build(blocked);
+      built.accounts.getDecryptedByName.mockImplementation(async (accountName: string) => ({
+        bank: accountName.startsWith('BNC') ? 'bnc' : 'vzla',
+        accountName,
+      }));
+      return built;
+    }
+
+    it('flags it for manual review and persists it on the account', async () => {
+      const { service, accounts } = buildBlocked();
+
+      const error = (await service
+        .validate({ ...(dto as object), account_name: 'BNC-PAOLA' } as never)
+        .catch((e: unknown) => e)) as ServiceUnavailableException;
+
+      expect(error).toBeInstanceOf(ServiceUnavailableException);
+      expect(error.getResponse()).toMatchObject({ reason: 'ip_blocked', manual_review: true });
+      expect(accounts.recordScrapeOutcome).toHaveBeenCalledWith('BNC-PAOLA', 'ip_blocked');
+    });
+
+    it("stops logging into any of the bank's accounts until the pause ends", async () => {
+      const { service, scrape } = buildBlocked();
+      await service.validate({ ...(dto as object), account_name: 'BNC-PAOLA' } as never).catch(() => undefined);
+
+      const error = (await service
+        .validate({ ...(dto as object), account_name: 'BNC-ALEXANDRA' } as never)
+        .catch((e: unknown) => e)) as ServiceUnavailableException;
+
+      expect(scrape).toHaveBeenCalledTimes(1);
+      expect(error).toBeInstanceOf(ServiceUnavailableException);
+      expect(error.getResponse()).toMatchObject({
+        reason: 'ip_blocked',
+        manual_review: true,
+        retryAfterSeconds: expect.any(Number),
+      });
+    });
+
+    it('leaves other banks alone', async () => {
+      const { service, scrape } = buildBlocked();
+      await service.validate({ ...(dto as object), account_name: 'BNC-PAOLA' } as never).catch(() => undefined);
+      scrape.mockResolvedValue([]);
+
+      const error = await service.validate(dto).catch((e: unknown) => e);
+
+      expect(scrape).toHaveBeenCalledTimes(2);
+      expect(error).toBeInstanceOf(NotFoundException);
+    });
   });
 
   describe('when part of the bank was read before the scrape failed', () => {
@@ -215,6 +272,7 @@ describe('TransactionsService.validate — consuming a transaction', () => {
       { getDecryptedByName: jest.fn(), recordScrapeOutcome: jest.fn() } as never,
       { create: jest.fn().mockReturnValue({ scrapeAndReturn: scrape }) } as never,
       new AccountLockService(),
+      new BankPauseService(),
     );
     return { service, repository, scrape };
   }

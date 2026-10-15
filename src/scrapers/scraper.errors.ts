@@ -44,14 +44,21 @@ export type ScrapeFailureReason =
    * un ser humano") in front of the page. Deliberately not solved: it needs
    * a person, so retrying automatically will not clear it.
    */
-  | 'bot_challenge';
+  | 'bot_challenge'
+  /**
+   * The bank's firewall refused our IP outright ("Web Page Blocked!", seen on
+   * BNC 2026-10-15). It covers every account of that bank at once and only
+   * the bank can lift it, so scraping it is paused (see BankPauseService)
+   * rather than retried.
+   */
+  | 'ip_blocked';
 
 /**
  * Failures a retry will not fix — someone has to check the payment by hand
  * (and, for the account, look at why). Callers get `manual_review: true` on
  * the 503, and the account's persisted scrape status says the same.
  */
-const MANUAL_REVIEW_REASONS: ReadonlySet<ScrapeFailureReason> = new Set(['bot_challenge']);
+const MANUAL_REVIEW_REASONS: ReadonlySet<ScrapeFailureReason> = new Set(['bot_challenge', 'ip_blocked']);
 
 export function requiresManualReview(reason: ScrapeFailureReason): boolean {
   return MANUAL_REVIEW_REASONS.has(reason);

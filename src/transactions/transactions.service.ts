@@ -13,9 +13,14 @@ import { ValidateTransactionDto } from './dto/validate-transaction.dto';
 import { AccountsService } from '../accounts/accounts.service';
 import { ScraperFactory } from '../scrapers/scraper.factory';
 import { AccountLockService } from '../scrapers/account-lock.service';
-import { ScraperUnavailableError, requiresManualReview } from '../scrapers/scraper.errors';
+import { BankPauseService } from '../scrapers/bank-pause.service';
+import {
+  ScrapeFailureReason,
+  ScraperUnavailableError,
+  requiresManualReview,
+} from '../scrapers/scraper.errors';
 import { parseQueryDateToDayRange } from '../scrapers/date.util';
-import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
+import { scrapeCooldownMs } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from './transaction-mapper.util';
 import { TransactionRecord, ValidateTransactionQuery } from './transaction.types';
 
@@ -77,6 +82,29 @@ function isOwnClaim(t: TransactionRecord, dto: ValidateTransactionDto): boolean 
   return !!dto.set_used && !!dto.used_by && t.usedBy === dto.used_by;
 }
 
+/** The 503 for "couldn't look at the bank" — see validate(). */
+function bankUnavailable(
+  bank: string,
+  reason: ScrapeFailureReason,
+  retryAfterSeconds?: number,
+): ServiceUnavailableException {
+  // `manual_review` tells the platform a retry won't help: route this
+  // payment to a person instead of looping on the endpoint.
+  const manualReview = requiresManualReview(reason);
+  return new ServiceUnavailableException({
+    statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+    success: false,
+    reason,
+    manual_review: manualReview,
+    ...(retryAfterSeconds !== undefined && { retryAfterSeconds }),
+    message: manualReview
+      ? `${bank} blocked the automated check (${reason}) — ` +
+        'this transaction must be validated manually.'
+      : `Could not reach ${bank} to check this transaction — ` +
+        'its status is unknown, not confirmed absent. Retry shortly.',
+  });
+}
+
 function alreadyUsed(t: TransactionRecord): ConflictException {
   return new ConflictException({
     success: false,
@@ -95,6 +123,7 @@ export class TransactionsService {
     private readonly accountsService: AccountsService,
     private readonly scraperFactory: ScraperFactory,
     private readonly accountLock: AccountLockService,
+    private readonly bankPause: BankPauseService,
   ) {}
 
   async list(dto: ListTransactionsDto): Promise<Omit<TransactionRecord, 'usedBy'>[]> {
@@ -154,11 +183,19 @@ export class TransactionsService {
     // concurrent requests for the same account don't scrape twice at once).
     const account = await this.accountsService.getDecryptedByName(dto.account_name);
 
+    // The bank's firewall blocked us recently: another login would only hit
+    // the block page again. Answer as the blocked scrape did, without one.
+    const pausedMs = this.bankPause.remainingMs(account.bank);
+    if (pausedMs > 0) {
+      this.logger.warn(`Not scraping '${dto.account_name}': ${account.bank} is paused after an IP block`);
+      throw bankUnavailable(account.bank.toUpperCase(), 'ip_blocked', Math.ceil(pausedMs / 1000));
+    }
+
     let newTransactionsSaved: number;
     try {
       newTransactionsSaved = await this.accountLock.withCooldownLock(
         dto.account_name,
-        SCRAPE_COOLDOWN_MS,
+        scrapeCooldownMs(account.bank),
         async () => {
           this.logger.log(`Scraping account '${dto.account_name}' (${account.bank}) on demand`);
           const scraper = this.scraperFactory.create(account);
@@ -177,6 +214,7 @@ export class TransactionsService {
       // is already a deliberate answer and propagates untouched.
       if (error instanceof ScraperUnavailableError) {
         await this.accountsService.recordScrapeOutcome(dto.account_name, error.reason);
+        this.bankPause.recordFailure(account.bank, error.reason);
 
         // Part of the bank may still have been read (one account's modal
         // loaded, another's didn't). That part is real data: save it, and if
@@ -193,20 +231,7 @@ export class TransactionsService {
         this.logger.error(
           `Scrape of '${dto.account_name}' failed (${error.reason}) — reporting 503: ${error.message}`,
         );
-        // `manual_review` tells the platform a retry won't help: route this
-        // payment to a person instead of looping on the endpoint.
-        const manualReview = requiresManualReview(error.reason);
-        throw new ServiceUnavailableException({
-          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
-          success: false,
-          reason: error.reason,
-          manual_review: manualReview,
-          message: manualReview
-            ? `${error.bank} blocked the automated check (${error.reason}) — ` +
-              'this transaction must be validated manually.'
-            : `Could not reach ${error.bank} to check this transaction — ` +
-              'its status is unknown, not confirmed absent. Retry shortly.',
-        });
+        throw bankUnavailable(error.bank, error.reason);
       }
       throw error;
     }

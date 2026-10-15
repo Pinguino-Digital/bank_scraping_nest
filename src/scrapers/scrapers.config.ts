@@ -4,6 +4,8 @@
  * selectors intentionally aren't scattered across the scraper classes.
  */
 
+import { BankId } from '../accounts/account.types';
+
 export const BDV_URL = 'https://bdvenlinea.banvenez.com/';
 
 export const BDV_SELECTORS = {
@@ -178,5 +180,33 @@ export const BNC_MAX_TABLE_PAGES = 10;
 /** Both banks only ever show ~1 page of "last N" transactions per account in practice. */
 export const DEFAULT_MAX_PAGES = 1;
 
+/**
+ * The block page a bank's firewall serves instead of the site when it has
+ * refused our IP (BNC, 2026-10-15: title "The URL you requested has been
+ * blocked", body "Web Page Blocked! … Event ID … Attack ID …").
+ */
+export const WAF_BLOCK_TEXT = /web page blocked|the url you requested has been blocked/i;
+
 /** Minimum time between scrapes of the same account — avoids hammering the bank with back-to-back logins. */
 export const SCRAPE_COOLDOWN_MS = 60_000;
+
+/**
+ * Per-bank overrides of SCRAPE_COOLDOWN_MS. BNC's firewall blocked our IP
+ * on 2026-10-15 after ~10 logins in 12 minutes across its two accounts —
+ * it counts per IP, not per account — so BNC accounts wait longer.
+ */
+const SCRAPE_COOLDOWN_MS_BY_BANK: Partial<Record<BankId, number>> = {
+  bnc: 120_000,
+};
+
+export function scrapeCooldownMs(bank: BankId): number {
+  return SCRAPE_COOLDOWN_MS_BY_BANK[bank] ?? SCRAPE_COOLDOWN_MS;
+}
+
+/**
+ * How long a bank stays paused after its firewall blocks us. Every login
+ * attempt in the meantime would only land on the block page again (and may
+ * keep the block alive), so the only request in this window is one probe
+ * once it ends.
+ */
+export const BANK_BLOCK_PAUSE_MS = 15 * 60_000;

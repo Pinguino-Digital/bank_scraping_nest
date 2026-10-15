@@ -14,9 +14,10 @@ import {
   BNC_URL,
   BOT_CHALLENGE_TEXT,
   DEFAULT_MAX_PAGES,
+  WAF_BLOCK_TEXT,
 } from './scrapers.config';
 
-type LoginOutcome = 'ok' | 'active_session' | 'failed';
+type LoginOutcome = 'ok' | 'active_session' | 'ip_blocked' | 'failed';
 
 /**
  * Port of `scrapping_bank/scraper_bnc.py` (`BNCScraper`) — BNC's two-step
@@ -48,6 +49,9 @@ export class BncScraper implements IBankScraper {
       const page = await context.newPage();
 
       const outcome = await this.login(page);
+      if (outcome === 'ip_blocked') {
+        throw new ScraperUnavailableError('BNC', 'ip_blocked', "BNC's firewall blocked our IP");
+      }
       if (outcome !== 'ok') {
         // Throw rather than return `[]`: callers must be able to tell "the
         // bank was unreachable" from "the transaction isn't there".
@@ -86,6 +90,8 @@ export class BncScraper implements IBankScraper {
     try {
       this.logger.log('Starting BNC login process - Step 1: Card and User ID');
       await page.goto(BNC_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      // The block page is final — don't wait out the card field's timeout.
+      if (await this.isFirewallBlock(page)) return 'ip_blocked';
 
       const cardField = page.locator(BNC_SELECTORS.cardNumberField).first();
       await cardField.waitFor({ state: 'visible', timeout: 20_000 });
@@ -126,10 +132,31 @@ export class BncScraper implements IBankScraper {
       await this.dumpPageState(page, 'login');
       return 'failed';
     } catch (error) {
+      // The block page can also render after a step already timed out.
+      if (await this.isFirewallBlock(page)) return 'ip_blocked';
       this.logger.error(`BNC login failed: ${(error as Error).message.split('\n')[0]}`);
       await this.dumpPageState(page, 'login');
       return 'failed';
     }
+  }
+
+  /**
+   * BNC's firewall page ("Web Page Blocked!"). Logs its Event/Attack IDs
+   * unredacted — they're the firewall's own incident numbers, not customer
+   * data, and BNC needs them to find and lift the block.
+   */
+  private async isFirewallBlock(page: Page): Promise<boolean> {
+    const title = await page.title().catch(() => '');
+    const text = await page.locator('body').innerText().catch(() => '');
+    if (!WAF_BLOCK_TEXT.test(title) && !WAF_BLOCK_TEXT.test(text)) return false;
+
+    const field = (label: string) =>
+      new RegExp(`${label}:\\s*([^\\s]+)`, 'i').exec(text)?.[1] ?? 'unknown';
+    this.logger.error(
+      `BNC's firewall blocked this IP — client IP ${field('Client IP')}, ` +
+        `event ID ${field('Event ID')}, attack ID ${field('Attack ID')} (quote these to BNC to get it lifted)`,
+    );
+    return true;
   }
 
   /**

@@ -5,7 +5,8 @@ import { AccountsService } from '../accounts/accounts.service';
 import { TransactionsRepository } from '../transactions/transactions.repository';
 import { ScraperFactory } from '../scrapers/scraper.factory';
 import { AccountLockService } from '../scrapers/account-lock.service';
-import { SCRAPE_COOLDOWN_MS } from '../scrapers/scrapers.config';
+import { BankPauseService } from '../scrapers/bank-pause.service';
+import { scrapeCooldownMs } from '../scrapers/scrapers.config';
 import { mapRawTransactions } from '../transactions/transaction-mapper.util';
 import { ScraperUnavailableError } from '../scrapers/scraper.errors';
 
@@ -35,6 +36,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     private readonly transactionsRepository: TransactionsRepository,
     private readonly scraperFactory: ScraperFactory,
     private readonly accountLock: AccountLockService,
+    private readonly bankPause: BankPauseService,
   ) {}
 
   onModuleInit() {
@@ -67,13 +69,19 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
 
     try {
-      const accounts = await this.accountsService.getAllDecrypted();
-      this.logger.log(`Scheduler tick: scraping ${accounts.length} account(s)`);
+      const all = await this.accountsService.getAllDecrypted();
+      // Accounts of a bank whose firewall blocked us wait out its pause.
+      const accounts = all.filter((account) => this.bankPause.remainingMs(account.bank) === 0);
+      const skipped = all.length - accounts.length;
+      this.logger.log(
+        `Scheduler tick: scraping ${accounts.length} account(s)` +
+          (skipped > 0 ? ` (${skipped} skipped: bank paused after an IP block)` : ''),
+      );
 
       await Promise.all(
         accounts.map((account) =>
           this.accountLock
-            .withCooldownLock(account.accountName, SCRAPE_COOLDOWN_MS, async () => {
+            .withCooldownLock(account.accountName, scrapeCooldownMs(account.bank), async () => {
               const scraper = this.scraperFactory.create(account);
               const raw = await scraper.scrapeAndReturn();
               const parsed = mapRawTransactions(raw, account.bank, account.accountName);
@@ -87,6 +95,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
               );
               if (error instanceof ScraperUnavailableError) {
                 await this.accountsService.recordScrapeOutcome(account.accountName, error.reason);
+                this.bankPause.recordFailure(account.bank, error.reason);
                 // Whatever was read before the failure is still real data.
                 if (error.partialTransactions.length > 0) {
                   const parsed = mapRawTransactions(
