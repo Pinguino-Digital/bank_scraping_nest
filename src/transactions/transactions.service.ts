@@ -183,12 +183,13 @@ export class TransactionsService {
     // concurrent requests for the same account don't scrape twice at once).
     const account = await this.accountsService.getDecryptedByName(dto.account_name);
 
-    // The bank's firewall blocked us recently: another login would only hit
-    // the block page again. Answer as the blocked scrape did, without one.
-    const pausedMs = this.bankPause.remainingMs(account.bank);
-    if (pausedMs > 0) {
-      this.logger.warn(`Not scraping '${dto.account_name}': ${account.bank} is paused after an IP block`);
-      throw bankUnavailable(account.bank.toUpperCase(), 'ip_blocked', Math.ceil(pausedMs / 1000));
+    // The bank blocked our IP or looks down (see BankPauseService): another
+    // login would only fail the same way, or make it worse. Answer as that
+    // failure did, without one.
+    const pause = this.bankPause.pausedFor(account.bank);
+    if (pause) {
+      this.logger.warn(`Not scraping '${dto.account_name}': ${account.bank} is paused (${pause.reason})`);
+      throw bankUnavailable(account.bank.toUpperCase(), pause.reason, Math.ceil(pause.remainingMs / 1000));
     }
 
     let newTransactionsSaved: number;
@@ -200,6 +201,7 @@ export class TransactionsService {
           this.logger.log(`Scraping account '${dto.account_name}' (${account.bank}) on demand`);
           const scraper = this.scraperFactory.create(account);
           const raw = await scraper.scrapeAndReturn();
+          this.bankPause.recordSuccess(account.bank);
           const parsed = mapRawTransactions(raw, account.bank, account.accountName);
           const saved = await this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
           await this.accountsService.recordScrapeOutcome(dto.account_name, 'ok');

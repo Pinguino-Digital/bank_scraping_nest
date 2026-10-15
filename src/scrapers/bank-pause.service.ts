@@ -1,42 +1,73 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { BankId } from '../accounts/account.types';
 import { ScrapeFailureReason } from './scraper.errors';
-import { BANK_BLOCK_PAUSE_MS } from './scrapers.config';
+import { BANK_BLOCK_PAUSE_MS, OUTAGE_BACKOFF } from './scrapers.config';
+
+export interface BankPause {
+  /** What the paused scrapes would most likely have failed with. */
+  reason: ScrapeFailureReason;
+  remainingMs: number;
+}
 
 /**
- * Bank-wide circuit breaker. A firewall block (`ip_blocked`) refuses our IP
- * for every account of that bank at once, so a per-account cooldown doesn't
- * help: on 2026-10-15 BNC's block page answered a fresh login attempt every
- * ~30s for hours. Once a bank blocks us, nothing logs into it until the
- * pause ends; then a single scrape probes whether the block was lifted.
+ * Bank-wide circuit breaker, for failures that hit every account of a bank
+ * at once — a per-account cooldown doesn't help with those:
  *
- * Shared between `TransactionsService.validate()` and the scheduler, like
- * AccountLockService. In-memory: a restart forgets the pause, which costs
- * one probe.
+ * - A firewall block (`ip_blocked`) refuses our IP outright: on 2026-10-15
+ *   BNC's block page answered a fresh login attempt every ~30s for hours.
+ * - An outage: that block followed a short BNC outage (16:06–16:08 UTC)
+ *   during which callers kept retrying, so logins quadrupled right as the
+ *   site came back. After OUTAGE_BACKOFF's threshold of consecutive failed
+ *   logins the bank pauses, longer each time, until a login succeeds.
+ *
+ * While paused nothing logs into the bank; when the pause ends a single
+ * scrape probes it. Shared between `TransactionsService.validate()` and the
+ * scheduler, like AccountLockService. In-memory: a restart forgets the
+ * pause, which costs one probe.
  */
 @Injectable()
 export class BankPauseService {
   private readonly logger = new Logger(BankPauseService.name);
-  private readonly pausedUntil = new Map<BankId, number>();
+  private readonly pauses = new Map<BankId, { until: number; reason: ScrapeFailureReason }>();
+  private readonly consecutiveLoginFailures = new Map<BankId, number>();
 
-  /** Pauses the bank if the failure is one that covers all its accounts. */
   recordFailure(bank: BankId, reason: ScrapeFailureReason): void {
-    if (reason !== 'ip_blocked') return;
-    this.pausedUntil.set(bank, Date.now() + BANK_BLOCK_PAUSE_MS);
-    this.logger.error(
-      `${bank} blocked our IP — pausing all ${bank} scrapes for ${BANK_BLOCK_PAUSE_MS / 60_000} min`,
-    );
+    if (reason === 'ip_blocked') {
+      this.pause(bank, BANK_BLOCK_PAUSE_MS, reason, `${bank} blocked our IP`);
+      return;
+    }
+
+    const backoff = OUTAGE_BACKOFF[bank];
+    if (reason !== 'login_failed' || !backoff) return;
+
+    const failures = (this.consecutiveLoginFailures.get(bank) ?? 0) + 1;
+    this.consecutiveLoginFailures.set(bank, failures);
+    if (failures < backoff.threshold) return;
+
+    const ms = Math.min(backoff.baseMs * 2 ** (failures - backoff.threshold), backoff.maxMs);
+    this.pause(bank, ms, reason, `${failures} ${bank} logins failed in a row — the bank looks down`);
   }
 
-  /** Milliseconds left on the bank's pause, or 0 if it may be scraped. */
-  remainingMs(bank: BankId): number {
-    const until = this.pausedUntil.get(bank);
-    if (until === undefined) return 0;
-    const remaining = until - Date.now();
-    if (remaining <= 0) {
-      this.pausedUntil.delete(bank);
-      return 0;
+  /** A login got through: the bank is up, so the outage backoff starts over. */
+  recordSuccess(bank: BankId): void {
+    this.consecutiveLoginFailures.delete(bank);
+    this.pauses.delete(bank);
+  }
+
+  /** The bank's current pause, or null if it may be scraped. */
+  pausedFor(bank: BankId): BankPause | null {
+    const pause = this.pauses.get(bank);
+    if (!pause) return null;
+    const remainingMs = pause.until - Date.now();
+    if (remainingMs <= 0) {
+      this.pauses.delete(bank);
+      return null;
     }
-    return remaining;
+    return { reason: pause.reason, remainingMs };
+  }
+
+  private pause(bank: BankId, ms: number, reason: ScrapeFailureReason, why: string): void {
+    this.pauses.set(bank, { until: Date.now() + ms, reason });
+    this.logger.error(`${why} — pausing all ${bank} scrapes for ${Math.round(ms / 1000)}s`);
   }
 }

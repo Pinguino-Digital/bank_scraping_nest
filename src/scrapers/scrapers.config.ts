@@ -210,3 +210,17 @@ export function scrapeCooldownMs(bank: BankId): number {
  * once it ends.
  */
 export const BANK_BLOCK_PAUSE_MS = 15 * 60_000;
+
+/**
+ * Backoff after consecutive failed logins (`login_failed`, which includes
+ * the site timing out), per bank: from `threshold` failures in a row the
+ * bank pauses `baseMs`, doubling with each further failure up to `maxMs`,
+ * until a login succeeds. BNC only: it has few accounts, so a run of
+ * failures means the site, not one account's bad password — with BDV's
+ * many accounts one broken credential could pause them all.
+ */
+export const OUTAGE_BACKOFF: Partial<
+  Record<BankId, { threshold: number; baseMs: number; maxMs: number }>
+> = {
+  bnc: { threshold: 3, baseMs: 2 * 60_000, maxMs: BANK_BLOCK_PAUSE_MS },
+};

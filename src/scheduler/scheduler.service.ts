@@ -70,12 +70,12 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
 
     try {
       const all = await this.accountsService.getAllDecrypted();
-      // Accounts of a bank whose firewall blocked us wait out its pause.
-      const accounts = all.filter((account) => this.bankPause.remainingMs(account.bank) === 0);
+      // Accounts of a paused bank (IP block or outage) wait out the pause.
+      const accounts = all.filter((account) => !this.bankPause.pausedFor(account.bank));
       const skipped = all.length - accounts.length;
       this.logger.log(
         `Scheduler tick: scraping ${accounts.length} account(s)` +
-          (skipped > 0 ? ` (${skipped} skipped: bank paused after an IP block)` : ''),
+          (skipped > 0 ? ` (${skipped} skipped: bank paused)` : ''),
       );
 
       await Promise.all(
@@ -84,6 +84,7 @@ export class SchedulerService implements OnModuleInit, OnModuleDestroy {
             .withCooldownLock(account.accountName, scrapeCooldownMs(account.bank), async () => {
               const scraper = this.scraperFactory.create(account);
               const raw = await scraper.scrapeAndReturn();
+              this.bankPause.recordSuccess(account.bank);
               const parsed = mapRawTransactions(raw, account.bank, account.accountName);
               const saved = await this.transactionsRepository.bulkInsertIgnoringDuplicates(parsed);
               this.logger.log(`[${account.accountName}] saved ${saved} new transaction(s)`);
