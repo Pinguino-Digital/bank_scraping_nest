@@ -1,12 +1,101 @@
 # Bank Automation API
 
-NestJS port of the original FastAPI + Selenium bank-scraping backend, backed by
-**Supabase** (Postgres) instead of MySQL. Logs into Venezuelan bank web portals
-(BNC and Banco de Venezuela / "vzla"), extracts transactions, and exposes a
-REST API for querying/validating them.
+A REST API that answers one question for businesses that get paid in
+Venezuela: **"did this payment actually land in my bank account?"** It logs
+into the account holder's own online banking (BNC and Banco de Venezuela /
+BDV), reads the movements, stores them in **Supabase** (Postgres), and lets
+other systems look a payment up by reference, date and amount, and mark it
+as used so it can't be credited twice.
 
-> **Educational project.** Scraping bank portals may violate the bank's ToS or
-> local law — keep that in mind before using this against a real account.
+It's the NestJS port of the original FastAPI + Selenium backend
+(`bank_scraping_app`), now on Postgres instead of MySQL.
+
+## The problem it solves
+
+### There is no practical way to get your own transactions out of a Venezuelan bank
+
+Most payments in Venezuela move as **Pago Móvil** and bank transfers in
+bolívares. A business that sells online (a store, a game, a subscription)
+gets a message from the customer saying "I already paid, here's the
+reference", and before delivering anything it has to confirm that the money
+is really in its account.
+
+In most countries that check is automated: the bank offers an API, a webhook,
+or an open-banking connection, or an aggregator (Plaid, Belvo and similar)
+connects to it for you. In Venezuela, in practice, none of that is within
+reach:
+
+- **No open banking.** There is no regulatory standard that obliges banks to
+  give account holders programmatic access to their own data, and the
+  regional aggregators don't connect to Venezuelan banks.
+- **Bank APIs are hard to obtain.** Where a bank does offer a payments or
+  conciliation API, it isn't self-service: there's no developer portal where
+  you sign up and get a key. Access goes through a commercial agreement and
+  paperwork with the bank, takes a long time, is aimed at large merchants,
+  and small businesses and independent developers rarely get it.
+- **Each bank is a separate effort.** Even with one bank's API, a business
+  that receives payments at two or three banks needs an agreement and an
+  integration for each — and nothing in common between them.
+- **The only interface that always exists is the web portal**, built for a
+  person sitting at a browser.
+
+### What doing it by hand costs
+
+Without an API, someone has to log into online banking, search the movements
+for the reference, compare the amount and date, and approve the payment in
+the business's system. That:
+
+- **Doesn't scale.** Every recharge or order waits for a person to be
+  available; at night, on weekends or at peak times, customers wait.
+- **Is error-prone.** References are long, banks show them differently (see
+  below), and a typo approves the wrong payment or rejects a good one.
+- **Opens the door to fraud.** An edited receipt screenshot looks real, and
+  the same genuine receipt can be sent twice — or to two different businesses
+  that use the same account — unless someone keeps track of what has already
+  been credited.
+
+### How this service solves it
+
+The service does what that person does, automatically, on the account
+holder's own accounts and with their credentials:
+
+1. **Reads the bank like a person would.** A Playwright browser logs into the
+   bank's web portal, opens the movements, reads them, and logs out. No bank
+   agreement or API access needed — only the online banking credentials the
+   account holder already has, stored encrypted (AES-256-GCM).
+2. **Keeps a copy of the movements in Postgres**, so most lookups are answered
+   from the database in milliseconds and the bank is only visited when a
+   payment isn't there yet (*scrape on miss*), plus an optional periodic sync
+   (`SCHEDULER_ENABLED`).
+3. **Exposes one endpoint, `GET /transaction/validate`**, that any system
+   (several projects share the same instance) can call with
+   `account_name + reference + date [+ monto]`, and gets a clear answer.
+
+It also handles the details that make verifying Venezuelan payments by hand
+fragile:
+
+| Real-world problem | What the service does |
+|---|---|
+| The reference on the payer's receipt is not the one the receiving bank records — often only the last digits match (e.g. interbank Pago Móvil). | Matches on the **last 6 digits**, always scoped to the requested account, optionally narrowed by exact `monto`. |
+| BNC drops leading zeros from short references (`91243` for a receipt's `091243`). | Also matches the reference without its leading zeros (by equality, so `191243` doesn't match). |
+| The same payment sent twice, or to two projects sharing one bank account. | A global `used` flag: once a transaction is consumed (`set_used=true`) any later attempt gets **409 `already_used`**, across every project. |
+| The caller's connection drops after the payment was marked used, and its retry gets rejected — the customer paid but was never credited. | `used_by` makes the claim idempotent: retrying with the same `used_by` returns the 200 it missed. |
+| "The payment doesn't exist" vs. "we couldn't reach the bank" are opposite answers, but a naive scraper returns an empty list for both. | **404** only when the bank was actually read and the payment isn't there; **503** (with a `reason`) when the bank couldn't be read, so the caller retries instead of rejecting a real payment. |
+| Banks sometimes put an anti-bot challenge or a firewall block in front of the portal, which no retry will clear. | The 503 carries `manual_review: true`: the payment goes to a person instead of the caller looping. The service never tries to solve those challenges. |
+| Banks don't tolerate parallel sessions on one account (BDV rejects a login while another session is open) and penalise too many logins. | One scrape at a time per account (`AccountLockService`), a per-account cooldown (**429**), and a bank-wide pause after a firewall block or a run of failures that look like an outage (`BankPauseService`). |
+
+### What it is not
+
+- **Read-only.** It reads movements; it never makes transfers or touches
+  anything else in the account.
+- **Not a replacement for an official API.** It depends on each bank's web
+  page: when a bank changes its UI, the selectors in
+  `scrapers/scrapers.config.ts` have to be updated, and a bank can decide to
+  block automated access at any time (when it does, payments fall back to
+  manual review). If you can get an official API from your bank, use it.
+- **Only for your own accounts.** Use it with accounts you own or are
+  explicitly authorised to operate, and check your bank's terms of use —
+  automating access to the web portal may go against them.
 
 ## Architecture
 
@@ -130,7 +219,7 @@ All routes except `/` and `/health` require `Authorization: Bearer <token>`.
 | GET | `/` | service info |
 | GET | `/health` | pings Supabase |
 | GET | `/transaction` | `limit,offset,cuenta?,referencia?` |
-| GET | `/transaction/validate` | `set_used,get_used,account_name,reference,date` — core scrape-on-miss flow |
+| GET | `/transaction/validate` | `set_used,get_used,account_name,reference,date,monto?,used_by?` — core scrape-on-miss flow; 200 found, 404 not in the bank, 409 already used, 429 cooldown, 503 bank unreachable |
 | GET | `/user`, `/user/:id` | list/get users |
 | POST | `/user/create` | body: `{username,password,email,token,admin?,active?}` |
 | GET | `/account` | list accounts (credentials never returned) |
